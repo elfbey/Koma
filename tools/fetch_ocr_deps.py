@@ -11,6 +11,7 @@ Uso:
 
 from __future__ import annotations
 
+import argparse
 import shutil
 import sys
 import urllib.request
@@ -18,6 +19,15 @@ import zipfile
 from pathlib import Path
 
 ORT_VERSION = "1.20.1"
+ANDROID_ORT_VERSION = "1.20.0"
+ANDROID_AAR_URL = (
+    "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/"
+    f"{ANDROID_ORT_VERSION}/onnxruntime-android-{ANDROID_ORT_VERSION}.aar"
+)
+ANDROID_NUGET_URL = (
+    "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/"
+    f"{ANDROID_ORT_VERSION}/microsoft.ml.onnxruntime.{ANDROID_ORT_VERSION}.nupkg"
+)
 NUGET_URL = (
     "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/"
     f"{ORT_VERSION}/microsoft.ml.onnxruntime.{ORT_VERSION}.nupkg"
@@ -106,28 +116,54 @@ def download(url: str, target: Path) -> Path:
     return target
 
 
-def fetch_onnxruntime() -> None:
-    package = download(NUGET_URL, DEPS / "downloads" / f"onnxruntime-{ORT_VERSION}.nupkg")
-    (ORT_DIR / "include").mkdir(parents=True, exist_ok=True)
-    (ORT_DIR / "bin").mkdir(parents=True, exist_ok=True)
-
+def extract_headers(package: Path, output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(package) as archive:
         members = set(archive.namelist())
+        for header in HEADERS:
+            if header not in members:
+                raise SystemExit(f"El paquete NuGet no contiene la cabecera requerida: {header}")
+            name = Path(header).name
+            with archive.open(header) as source, (output_dir / name).open("wb") as target:
+                shutil.copyfileobj(source, target)
+            print(f"[ok  ] {name}", flush=True)
+
+
+def fetch_onnxruntime() -> None:
+    package = download(NUGET_URL, DEPS / "downloads" / f"onnxruntime-{ORT_VERSION}.nupkg")
+    (ORT_DIR / "bin").mkdir(parents=True, exist_ok=True)
+    extract_headers(package, ORT_DIR / "include")
+
+    with zipfile.ZipFile(package) as archive:
         dll = "runtimes/win-x64/native/onnxruntime.dll"
-        if dll not in members:
+        if dll not in set(archive.namelist()):
             raise SystemExit("El paquete NuGet no contiene onnxruntime.dll de win-x64.")
         with archive.open(dll) as source, (ORT_DIR / "bin" / "onnxruntime.dll").open("wb") as target:
             shutil.copyfileobj(source, target)
         print("[ok  ] onnxruntime.dll", flush=True)
 
-        for header in HEADERS:
-            if header not in members:
-                print(f"[warn] falta la cabecera {header}", flush=True)
-                continue
-            name = Path(header).name
-            with archive.open(header) as source, (ORT_DIR / "include" / name).open("wb") as target:
-                shutil.copyfileobj(source, target)
-            print(f"[ok  ] {name}", flush=True)
+
+def fetch_onnxruntime_android(abi: str) -> None:
+    package = download(
+        ANDROID_AAR_URL,
+        DEPS / "downloads" / f"onnxruntime-android-{ANDROID_ORT_VERSION}.aar",
+    )
+    headers_package = download(
+        ANDROID_NUGET_URL,
+        DEPS / "downloads" / f"onnxruntime-android-headers-{ANDROID_ORT_VERSION}.nupkg",
+    )
+    output_dir = DEPS / "onnxruntime-android"
+    library_dir = output_dir / abi
+    library_dir.mkdir(parents=True, exist_ok=True)
+    extract_headers(headers_package, output_dir / "include")
+
+    member = f"jni/{abi}/libonnxruntime.so"
+    with zipfile.ZipFile(package) as archive:
+        if member not in set(archive.namelist()):
+            raise SystemExit(f"El AAR de ONNX Runtime no contiene {member}.")
+        with archive.open(member) as source, (library_dir / "libonnxruntime.so").open("wb") as target:
+            shutil.copyfileobj(source, target)
+    print(f"[ok  ] {library_dir / 'libonnxruntime.so'}", flush=True)
 
 
 def fetch_model() -> None:
@@ -145,7 +181,24 @@ def fetch_model() -> None:
 
 
 def main() -> int:
-    fetch_onnxruntime()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--android",
+        action="store_true",
+        help="Descarga ONNX Runtime Android AAR y sus cabeceras C.",
+    )
+    parser.add_argument(
+        "--abi",
+        default="arm64-v8a",
+        choices=("arm64-v8a", "armeabi-v7a", "x86_64"),
+        help="ABI Android que se descargará (por defecto: arm64-v8a).",
+    )
+    args = parser.parse_args()
+
+    if args.android:
+        fetch_onnxruntime_android(args.abi)
+    else:
+        fetch_onnxruntime()
     fetch_model()
     print(f"[done] dependencias de OCR en {DEPS}", flush=True)
     return 0
