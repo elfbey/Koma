@@ -48,7 +48,12 @@ constexpr double kLinePadX = 0.02;
 
 QString defaultRuntimePath()
 {
+#ifdef Q_OS_ANDROID
+    // El runtime compartido se empaqueta dentro del directorio nativo del APK.
+    return QStringLiteral("onnxruntime");
+#else
     return QCoreApplication::applicationDirPath() + QStringLiteral("/onnxruntime.dll");
+#endif
 }
 
 QString defaultModelPath()
