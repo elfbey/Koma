@@ -81,12 +81,10 @@ QComboBox, QLineEdit, QTextEdit, QPlainTextEdit { background: #ffffff;
     selection-background-color: #2f6fed; selection-color: #ffffff; }
 QComboBox:focus, QLineEdit:focus, QTextEdit:focus { border: 1px solid #2f6fed; }
 QComboBox { min-height: 22px; }
-#ifdef Q_OS_ANDROID
-QPushButton { min-height: 42px; padding: 8px 12px; }
-QComboBox { min-height: 42px; }
-QTextEdit { font-size: 11pt; }
-QListWidget::item { padding: 8px 10px; min-height: 34px; }
-#endif
+QTabWidget#mobileWorkspace QPushButton { min-height: 42px; padding: 8px 12px; }
+QTabWidget#mobileWorkspace QComboBox { min-height: 42px; }
+QTabWidget#mobileWorkspace QTextEdit { font-size: 11pt; }
+QTabWidget#mobileWorkspace QListWidget::item { padding: 8px 10px; min-height: 34px; }
 QTextEdit { font-size: 10pt; }
 QComboBox::drop-down { border: none; width: 22px; }
 QPushButton { background: #ffffff; border: 1px solid #d7dce6; border-radius: 6px;
