@@ -3,6 +3,10 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QPluginLoader>
+#ifdef Q_OS_ANDROID
+#include <QJniObject>
+#include <QNativeInterface>
+#endif
 
 namespace et {
 
@@ -35,7 +39,23 @@ void PluginManager::loadFromDirectory(const QString &directory)
     m_diagnostics.clear();
     m_directory = directory;
 
-    QDir dir(directory);
+    QString pluginSearchDirectory = directory;
+#ifdef Q_OS_ANDROID
+    // Qt Android uygulamasındaki nativeLibraryDir, APK'ye eklenen .so
+    // eklentilerinin kurulumdan sonra bulunduğu gerçek klasördür.
+    const QJniObject context = QNativeInterface::QAndroidApplication::context();
+    if (context.isValid()) {
+        const QJniObject applicationInfo = context.callObjectMethod(
+            "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;");
+        const QString nativeLibraryDirectory = applicationInfo
+            .getObjectField("nativeLibraryDir", "Ljava/lang/String;").toString();
+        if (!nativeLibraryDirectory.isEmpty())
+            pluginSearchDirectory = nativeLibraryDirectory;
+    }
+#endif
+    m_directory = pluginSearchDirectory;
+
+    QDir dir(pluginSearchDirectory);
     if (!dir.exists()) {
         m_diagnostics.append(tr("No existe la carpeta de plugins: %1").arg(directory));
         return;
