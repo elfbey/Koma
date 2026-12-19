@@ -5,12 +5,15 @@
 #include "core/OcrSignRules.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QPainter>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QMutexLocker>
 #include <QStringList>
 #include <QThread>
+#include <QStandardPaths>
 #include <QTransform>
 #include <algorithm>
 #include <atomic>
@@ -1069,11 +1072,52 @@ QVector<WordSegment> splitWords(const QImage &crop)
     return segments;
 }
 
+QString ocrModelsDirectory()
+{
+#ifdef Q_OS_ANDROID
+    const QString directory =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+        + QStringLiteral("/models");
+    if (!QDir().mkpath(directory))
+        return directory;
+
+    // ONNX ağırlıkları APK kaynaklarına gömülür; çalışma anında uygulamanın
+    // özel dosya alanına çıkarılır, böylece ONNX Runtime dosya yolu alabilir.
+    const QStringList modelFiles = {
+        QStringLiteral("det.onnx"),
+        QStringLiteral("rec.onnx"),
+        QStringLiteral("ppocr_keys_v1.txt"),
+        QStringLiteral("latin_rec.onnx"),
+        QStringLiteral("en_rec.onnx"),
+        QStringLiteral("cjk_rec.onnx"),
+        QStringLiteral("ppocrv5_dict.txt"),
+        QStringLiteral("korean_rec.onnx"),
+        QStringLiteral("ppocrv5_korean_dict.txt"),
+        QStringLiteral("eslav_rec.onnx"),
+        QStringLiteral("ppocrv5_eslav_dict.txt")
+    };
+    for (const QString &name : modelFiles) {
+        QFile source(QStringLiteral(":/models/") + name);
+        if (!source.open(QIODevice::ReadOnly))
+            continue;
+        const QString targetPath = directory + QLatin1Char('/') + name;
+        if (QFileInfo::exists(targetPath) && QFileInfo(targetPath).size() == source.size())
+            continue;
+        QFile target(targetPath);
+        if (target.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            target.write(source.readAll());
+    }
+    return directory;
+#else
+    return QCoreApplication::applicationDirPath() + QStringLiteral("/models");
+#endif
+}
+
 } // namespace
 
 OnnxOcrPlugin::OnnxOcrPlugin()
 {
-    const QString directory = QCoreApplication::applicationDirPath() + QStringLiteral("/models");
+    const QString directory = ocrModelsDirectory();
     // Modelo CJK de PP-OCRv5: chino, japonés (kana y kanji) y texto girado. Su
     // exportación no lleva el diccionario en los metadatos, así que se carga
     // aparte. Sin él queda el chino de PP-OCRv4, que no tiene kana.
