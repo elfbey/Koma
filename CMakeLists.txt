@@ -8,16 +8,33 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Network Test LinguistTools)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Network LinguistTools)
+if(NOT ANDROID)
+    find_package(Qt6 6.5 REQUIRED COMPONENTS Test)
+endif()
 qt_standard_project_setup()
 
 # ---------------------------------------------------------------- núcleo
 set(DEPS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/.deps)
-set(ORT_DIR ${DEPS_DIR}/onnxruntime)
+if(ANDROID)
+    set(ORT_DIR ${DEPS_DIR}/onnxruntime-android)
+    set(ORT_LIBRARY ${ORT_DIR}/${ANDROID_ABI}/libonnxruntime.so)
+else()
+    set(ORT_DIR ${DEPS_DIR}/onnxruntime)
+endif()
 if(NOT EXISTS ${ORT_DIR}/include/onnxruntime_c_api.h)
-    message(FATAL_ERROR
-        "Faltan las dependencias del OCR. Ejecuta primero:\n"
-        "    py -3 tools/fetch_ocr_deps.py")
+    if(ANDROID)
+        message(FATAL_ERROR
+            "Faltan las dependencias ONNX Runtime Android. Ejecuta: "
+            "python tools/fetch_ocr_deps.py --android --abi ${ANDROID_ABI}")
+    else()
+        message(FATAL_ERROR
+            "Faltan las dependencias del OCR. Ejecuta primero:\n"
+            "    py -3 tools/fetch_ocr_deps.py")
+    endif()
+endif()
+if(ANDROID AND NOT EXISTS ${ORT_LIBRARY})
+    message(FATAL_ERROR "No se encontró ONNX Runtime para ${ANDROID_ABI}: ${ORT_LIBRARY}")
 endif()
 
 add_library(editortrad_core STATIC
@@ -119,6 +136,27 @@ editortrad_add_plugin(plugin_onnx_ocr
         plugins/onnx_ocr/plugin.json
     LIBS Qt6::Gui
 )
+if(ANDROID)
+    # El runtime Android se enlaza al módulo OCR y se incorpora al APK.
+    target_link_libraries(plugin_onnx_ocr PRIVATE ${ORT_LIBRARY})
+    set(ET_ANDROID_OCR_MODEL_NAMES
+        det.onnx rec.onnx ppocr_keys_v1.txt
+        latin_rec.onnx en_rec.onnx cjk_rec.onnx ppocrv5_dict.txt
+        korean_rec.onnx ppocrv5_korean_dict.txt eslav_rec.onnx ppocrv5_eslav_dict.txt)
+    set(ET_ANDROID_OCR_MODEL_FILES)
+    foreach(ET_MODEL_NAME IN LISTS ET_ANDROID_OCR_MODEL_NAMES)
+        if(EXISTS ${DEPS_DIR}/models/${ET_MODEL_NAME})
+            list(APPEND ET_ANDROID_OCR_MODEL_FILES ${DEPS_DIR}/models/${ET_MODEL_NAME})
+        elseif(ET_MODEL_NAME STREQUAL "det.onnx" OR ET_MODEL_NAME STREQUAL "rec.onnx"
+               OR ET_MODEL_NAME STREQUAL "ppocr_keys_v1.txt")
+            message(FATAL_ERROR "Falta el modelo OCR obligatorio: ${DEPS_DIR}/models/${ET_MODEL_NAME}")
+        endif()
+    endforeach()
+    qt_add_resources(plugin_onnx_ocr android_ocr_models
+        PREFIX "/models"
+        BASE "${DEPS_DIR}/models"
+        FILES ${ET_ANDROID_OCR_MODEL_FILES})
+endif()
 target_include_directories(plugin_onnx_ocr PRIVATE ${ORT_DIR}/include)
 
 editortrad_add_plugin(plugin_font_matcher
@@ -187,7 +225,7 @@ add_dependencies(editor-trad
 )
 
 find_program(ET_LRELEASE lrelease HINTS $ENV{QTDIR}/bin)
-if(ET_LRELEASE)
+if(ET_LRELEASE AND NOT ANDROID)
     # Traducciones de Qt para los textos propios del framework: botones de los
     # diálogos (Abrir/Cancelar/Sí/No) y filtros de archivo. Se copian solo las
     # dos que usa la app, no el paquete entero de Qt.
@@ -227,6 +265,13 @@ else()
     message(WARNING "No se encontró lrelease: la interfaz usará el idioma original.")
 endif()
 
+if(ANDROID)
+    # Los modelos se empaquetan como recursos Qt dentro del plugin OCR.
+    # El propio plugin los extrae al directorio privado de la aplicación.
+    add_custom_target(editortrad_ocr_assets ALL
+        COMMAND ${CMAKE_COMMAND} -E echo "OCR models are bundled into the Android plugin"
+        COMMENT "Preparando recursos OCR para Android")
+else()
 # Plugin de plataforma «offscreen», necesario para el modo --ocr sin pantalla.
 execute_process(COMMAND "${ET_QMAKE}" -query QT_INSTALL_PLUGINS
     OUTPUT_VARIABLE ET_QT_PLUGINS OUTPUT_STRIP_TRAILING_WHITESPACE)
@@ -275,6 +320,9 @@ foreach(ET_OPTIONAL_DICT ppocrv5_dict ppocrv5_korean_dict ppocrv5_eslav_dict)
     endif()
 endforeach()
 
+
+endif()
+
 # Despliegue de las DLL de Qt junto al ejecutable, para que funcione desde build/.
 if(WIN32)
     get_filename_component(ET_QT_BIN "${ET_QT_PLUGINS}/../bin" ABSOLUTE)
@@ -294,7 +342,26 @@ endif()
 
 add_dependencies(editor-trad editortrad_ocr_assets)
 
+if(ANDROID)
+    # QT_ANDROID_EXTRA_LIBS hace que Qt empaquete los módulos que QPluginLoader
+    # descubre en nativeLibraryDir al arrancar la aplicación.
+    set(ET_ANDROID_EXTRA_LIBS
+        "$<TARGET_FILE:plugin_region_segmenter>"
+        "$<TARGET_FILE:plugin_txt_exporter>"
+        "$<TARGET_FILE:plugin_libretranslate>"
+        "$<TARGET_FILE:plugin_google_translate>"
+        "$<TARGET_FILE:plugin_deepl>"
+        "$<TARGET_FILE:plugin_edge_translate>"
+        "$<TARGET_FILE:plugin_font_matcher>"
+        "$<TARGET_FILE:plugin_onnx_ocr>"
+        "${ORT_LIBRARY}")
+    set_property(TARGET editor-trad PROPERTY QT_ANDROID_EXTRA_LIBS "${ET_ANDROID_EXTRA_LIBS}")
+    set_property(TARGET editor-trad PROPERTY QT_ANDROID_PACKAGE_NAME "org.koma.mobile")
+    set_property(TARGET editor-trad PROPERTY QT_ANDROID_APP_NAME "Koma")
+endif()
+
 # ---------------------------------------------------------------- pruebas
+if(NOT ANDROID)
 enable_testing()
 if(WIN32)
     # WIC: decodificador del sistema para formatos que Qt no trae (WebP).
@@ -327,3 +394,5 @@ add_test(NAME core COMMAND ${CMAKE_COMMAND}
     -DREPORT=${CMAKE_BINARY_DIR}/test_core_report.txt
     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tests.cmake)
 set_tests_properties(core PROPERTIES PASS_REGULAR_EXPRESSION "Totals: [0-9]+ passed, 0 failed")
+
+endif() # NOT ANDROID: desktop test executable and CTest suite
