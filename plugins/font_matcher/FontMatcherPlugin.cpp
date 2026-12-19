@@ -1,0 +1,2572 @@
+#include "FontMatcherPlugin.h"
+
+#include <QCryptographicHash>
+#include <QDataStream>
+#include <QDir>
+#include <QDirIterator>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QStandardPaths>
+#include <QFileInfo>
+#include <QFont>
+#include <QHash>
+#include <QSet>
+#include <QFontDatabase>
+#include <QFontMetricsF>
+#include <QImage>
+#include <QPainter>
+#include <QPainterPath>
+#include <QRawFont>
+#include <QTransform>
+#include <QUrl>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace et {
+namespace {
+
+constexpr int kLineHeight = 32;        ///< Alto del mapa de línea normalizado.
+constexpr int kGlyphHeight = 24;       ///< Alto del mapa de un glifo.
+constexpr double kMinimumScore = 0.35; ///< Sin esto no hay forma parecida que mostrar.
+constexpr double kReliableScore = 0.75;///< Coincidencia de forma sostenida, no probabilidad.
+constexpr double kRelativeMargin = 0.80;///< Se muestra un conjunto amplio, no solo el primero.
+constexpr double kDuplicateSimilarity = 0.93; ///< Casi iguales: se conserva la mejor.
+constexpr int kCandidateBudget = 800;  ///< Estilos rasterizados tras el prefiltro.
+constexpr double kAspectWindow = 2.2;  ///< Solo descarta lo que no puede corresponder.
+constexpr int kMaxCandidates = 20;     ///< Tamaño del conjunto que se devuelve.
+
+// Filtro de clase: una fuente rotulada a mano se dibuja con muchos nodos de
+// contorno para el recorrido que tiene; una grotesca constructiva, con pocos.
+// El valor absoluto depende de qué letras lleva el texto, así que se compara
+// con la mediana de lo instalado para ese mismo texto: en las pruebas, las
+// grotescas quedan entre 0,54 y 1,18 veces la mediana y la rotulación entre
+// 1,47 y 7,05. El umbral se sitúa por encima de las grotescas y por debajo de
+// la rotulación más simple (Comic Neue 1,47, Handlee 1,49).
+constexpr double kLetteringNodesRatio = 1.35;
+// Tolerancias medidas sobre lo instalado, no ajustadas a ningún recorte: la
+// inclinación estimada a 20 px varía ±0,4 entre fuentes del mismo estilo, así
+// que el filtro descarta lo que no puede ser la misma voz, no lo que no es
+// idéntico. El grosor se atenúa al difuminarse la tinta del recorte.
+constexpr double kSlantTolerance = 0.40;        ///< Tangente.
+constexpr double kWeightRatioLow = 0.60;        ///< Grosor admisible frente al recorte.
+constexpr double kWeightRatioHigh = 1.70;
+constexpr double kWidthTolerance = 1.30;        ///< Proporción de línea admisible.
+// Un conjunto más corto que esto no sirve para comparar a ojo: si las
+// comprobaciones de inclinación o grosor lo dejan por debajo, se relajan antes
+// que mostrar cuatro muestras y esconder el resto de la clase.
+constexpr int kMinimumClassSet = 8;
+/// Ninguna lista baja de aquí: el filtro reordena, no recorta.
+constexpr int kMinimumCandidates = 5;
+
+// Respaldo en línea: familias descargadas de Google Fonts (OFL), Fontsource
+// (archivo libre, OFL/Apache), Fontshare (gratis personal y comercial, no OFL),
+// DaFont (licencia por fuente, muchas solo personales) y Font Squirrel
+// (verificado para uso comercial). No es un catálogo incluido: vive en %APPDATA%.
+static const QSet<QString> googleFamilySlugs = {
+    QStringLiteral("Permanent Marker"), QStringLiteral("Luckiest Guy"),
+    QStringLiteral("Bungee"), QStringLiteral("Titan One"), QStringLiteral("Sigmar One"),
+    QStringLiteral("Chewy"), QStringLiteral("Slackey"), QStringLiteral("Creepster"),
+    QStringLiteral("Gloria Hallelujah"), QStringLiteral("Rock Salt"),
+    QStringLiteral("Amatic SC"), QStringLiteral("Caveat Brush"), QStringLiteral("Sedgwick Ave"),
+    QStringLiteral("Sriracha"), QStringLiteral("Schoolbell"), QStringLiteral("Reenie Beanie"),
+    QStringLiteral("Mansalva"), QStringLiteral("Balsamiq Sans"), QStringLiteral("Rowdies"),
+    QStringLiteral("Lilita One"), QStringLiteral("Boogaloo"), QStringLiteral("Knewave"),
+    QStringLiteral("Fugaz One"), QStringLiteral("Carter One"),
+    QStringLiteral("Bubblegum Sans"), QStringLiteral("Baloo 2"), QStringLiteral("Fredoka"),
+    QStringLiteral("Mali"), QStringLiteral("Itim"), QStringLiteral("Pridi"), QStringLiteral("K2D"),
+    QStringLiteral("Bai Jamjuree"), QStringLiteral("Chakra Petch"), QStringLiteral("Sniglet"),
+    QStringLiteral("Griffy"), QStringLiteral("Loved by the King"),
+    QStringLiteral("Just Another Hand"), QStringLiteral("Nothing You Could Do"),
+    QStringLiteral("Homemade Apple"),
+    // CJK en línea: solo se descargan cuando el bloque usa escritura CJK.
+    QStringLiteral("Noto Sans JP"), QStringLiteral("Yusei Magic"),
+    QStringLiteral("Hachi Maru Pop"), QStringLiteral("Dela Gothic One"),
+    QStringLiteral("Noto Sans KR"), QStringLiteral("Nanum Pen Script"),
+    QStringLiteral("Jua"), QStringLiteral("Do Hyeon"),
+    QStringLiteral("Noto Sans SC"), QStringLiteral("ZCOOL KuaiLe"),
+    QStringLiteral("Ma Shan Zheng"), QStringLiteral("Long Cang"),
+};
+
+static const QHash<QString, QString> daFontSlugs = {
+    {QStringLiteral("Anime Ace"), QStringLiteral("anime_ace")},
+    {QStringLiteral("Wild Words"), QStringLiteral("wild_words")},
+    {QStringLiteral("Annie Letter"), QStringLiteral("annie_letter")},
+    {QStringLiteral("Digital Strip"), QStringLiteral("digital_strip")},
+    {QStringLiteral("Komika Text"), QStringLiteral("komika_text")},
+    {QStringLiteral("CCDave Gibbons"), QStringLiteral("ccdave_gibbons")},
+    {QStringLiteral("Comicrazy"), QStringLiteral("comicrazy")},
+    {QStringLiteral("Bangers Smash"), QStringLiteral("bangers_smash")},
+    {QStringLiteral("Captain Comic"), QStringLiteral("captain_comic")},
+    {QStringLiteral("Expressway"), QStringLiteral("expressway")},
+};
+
+static const QSet<QString> squirrelFamilies = {
+    QStringLiteral("Komika Text"), QStringLiteral("Vollkorn"), QStringLiteral("Delius"),
+    QStringLiteral("Handlee"), QStringLiteral("Caveat"),
+};
+
+/// Fontsource: familia y su nombre en la web del archivo.
+static const QHash<QString, QString> fontSourceSlugs = {
+    {QStringLiteral("Alfa Slab One"), QStringLiteral("alfa-slab-one")},
+    {QStringLiteral("Paytone One"), QStringLiteral("paytone-one")},
+    {QStringLiteral("Righteous"), QStringLiteral("righteous")},
+    {QStringLiteral("Bowlby One SC"), QStringLiteral("bowlby-one-sc")},
+    {QStringLiteral("Ultra"), QStringLiteral("ultra")},
+    {QStringLiteral("Russo One"), QStringLiteral("russo-one")},
+    {QStringLiteral("Yellowtail"), QStringLiteral("yellowtail")},
+    {QStringLiteral("Patrick Hand"), QStringLiteral("patrick-hand")},
+    {QStringLiteral("Monoton"), QStringLiteral("monoton")},
+    {QStringLiteral("Bungee Shade"), QStringLiteral("bungee-shade")},
+    {QStringLiteral("Archivo Black"), QStringLiteral("archivo-black")},
+};
+
+/// Open Font Library: familia y nombre del proyecto en la web.
+static const QHash<QString, QString> openFontLibrarySlugs = {
+    {QStringLiteral("Obuu"), QStringLiteral("obuu")},
+    {QStringLiteral("Sixrow"), QStringLiteral("sixrow")},
+    {QStringLiteral("The Alarm"), QStringLiteral("the-alarm")},
+    {QStringLiteral("Destroya"), QStringLiteral("destroya")},
+    {QStringLiteral("Silverblade"), QStringLiteral("silverblade")},
+    {QStringLiteral("Patchwork"), QStringLiteral("patchwork")},
+    {QStringLiteral("Sputnik"), QStringLiteral("sputnik")},
+    {QStringLiteral("Monumental"), QStringLiteral("monumental")},
+    {QStringLiteral("Funtype"), QStringLiteral("funtype")},
+    {QStringLiteral("Clayborn"), QStringLiteral("clayborn")},
+};
+
+/// FontPicnic: familia y su carpeta en la web.
+static const QHash<QString, QString> fontPicnicSlugs = {
+    {QStringLiteral("Coiny"), QStringLiteral("coiny")},
+    {QStringLiteral("Shrikhand"), QStringLiteral("shrikhand")},
+    {QStringLiteral("Abril Fatface"), QStringLiteral("abrilfatface")},
+    {QStringLiteral("Kalam"), QStringLiteral("kalam")},
+    {QStringLiteral("Shadows Into Light"), QStringLiteral("shadowsintolight")},
+};
+
+/// Velvetyne: familia y su carpeta en la web.
+static const QHash<QString, QString> velvetyneSlugs = {
+    {QStringLiteral("Daubenton"), QStringLiteral("daubenton")},
+    {QStringLiteral("Boeticher"), QStringLiteral("boeticher")},
+    {QStringLiteral("Format 1452"), QStringLiteral("format-1452")},
+    {QStringLiteral("Victorianna"), QStringLiteral("victorianna")},
+    {QStringLiteral("Mourier"), QStringLiteral("mourier")},
+    {QStringLiteral("Lment"), QStringLiteral("lment")},
+    {QStringLiteral("Trickster"), QStringLiteral("trickster")},
+    {QStringLiteral("Typefesse"), QStringLiteral("typefesse")},
+};
+
+/// Collletttivo: familia y su carpeta en la web.
+static const QHash<QString, QString> collletttivoSlugs = {
+    {QStringLiteral("Absans"), QStringLiteral("absans")},
+    {QStringLiteral("Apfel Grotezk"), QStringLiteral("apfel-grotezk")},
+    {QStringLiteral("Aujournuit"), QStringLiteral("aujournuit")},
+    {QStringLiteral("Borges"), QStringLiteral("borges")},
+    {QStringLiteral("Coconat"), QStringLiteral("coconat")},
+    {QStringLiteral("Halibut"), QStringLiteral("halibut")},
+    {QStringLiteral("Mattone"), QStringLiteral("mattone")},
+    {QStringLiteral("Ortica"), QStringLiteral("ortica")},
+};
+
+/// Fontshare (Indian Type Foundry): familia y su nombre en la web.
+static const QHash<QString, QString> fontShareSlugs = {
+    {QStringLiteral("Comico"), QStringLiteral("comico")},
+    {QStringLiteral("Boxing"), QStringLiteral("boxing")},
+    {QStringLiteral("Tanker"), QStringLiteral("tanker")},
+    {QStringLiteral("Striper"), QStringLiteral("striper")},
+    {QStringLiteral("Chubbo"), QStringLiteral("chubbo")},
+    {QStringLiteral("Technor"), QStringLiteral("technor")},
+};
+
+bool isOnlineFamily(const QString &family, const QStringList &extraDirs,
+                    const QSet<QString> &extraNames)
+{
+    bool onlineDir = false;
+    for (const QString &dir : extraDirs) {
+        if (dir.contains(QStringLiteral("online-fonts"))) {
+            onlineDir = true;
+            break;
+        }
+    }
+    if (!onlineDir)
+        return false;
+    // Solo de verdad en línea si la familia vino de las carpetas extra
+    // (o coincide con una lista en línea conocida). Así Arial (sistema)
+    // conserva su aviso de sistema.
+    if (extraNames.contains(family))
+        return true;
+    if (googleFamilySlugs.contains(family) || daFontSlugs.contains(family)
+        || squirrelFamilies.contains(family) || fontSourceSlugs.contains(family)
+        || fontShareSlugs.contains(family) || openFontLibrarySlugs.contains(family)
+        || fontPicnicSlugs.contains(family) || velvetyneSlugs.contains(family)
+        || collletttivoSlugs.contains(family))
+        return true;
+    return false;
+}
+
+/// Mapa de cobertura de tinta ya normalizado.
+///
+/// `coverage` usa 0 para el fondo y 255 para el trazo pleno, conserva la
+/// proporción ancho/alto de la tinta y tiene una altura fija para poder
+/// comparar mapas de distinto tamaño original.
+struct InkShape {
+    QImage coverage;
+    /// Copia suavizada una sola vez: comparar no debe repetir el filtro.
+    QImage soft;
+    double aspect = 0.0;
+    double density = 0.0;
+    /// Alto de la tinta antes de normalizar, en píxeles de la imagen de origen.
+    int nativeHeight = 0;
+    bool valid = false;
+};
+
+/// Convierte un recorte o un render en un mapa de cobertura con la tinta
+/// siempre clara (255) sobre fondo 0, con independencia de la polaridad.
+QImage trimToDominantLine(const QImage &coverage);
+QImage pruneBorderComponents(const QImage &coverage);
+
+QImage coverageFromImage(const QImage &source, int letters = 0)
+{
+    if (source.isNull())
+        return {};
+
+    const QImage gray = source.convertToFormat(QImage::Format_Grayscale8);
+    const int width = gray.width();
+    const int height = gray.height();
+    if (width < 2 || height < 2)
+        return {};
+
+    qint64 histogram[256] = {0};
+    for (int y = 0; y < height; ++y) {
+        const uchar *row = gray.constScanLine(y);
+        for (int x = 0; x < width; ++x)
+            ++histogram[row[x]];
+    }
+    const qint64 total = static_cast<qint64>(width) * height;
+    auto levelAt = [&histogram, total](double fraction) {
+        qint64 accumulated = 0;
+        const qint64 limit = std::max<qint64>(1, static_cast<qint64>(total * fraction));
+        for (int value = 0; value < 256; ++value) {
+            accumulated += histogram[value];
+            if (accumulated >= limit)
+                return value;
+        }
+        return 255;
+    };
+    const int darkest = levelAt(0.004);
+    const int lightest = levelAt(0.996);
+    if (lightest - darkest < 12)
+        return {}; // Sin contraste: no hay texto que comparar.
+
+    // La tinta es la minoría casi siempre, pero una letra gruesa y pegada
+    // puede pasar de la mitad del recorte. Decide el borde: el papel ocupa el
+    // marco del recorte y la tinta no. Así una línea densa no se invierte y
+    // una letra clara sobre fondo negro tampoco.
+    const int middle = (darkest + lightest) / 2;
+    qint64 borderHistogram[256] = {0};
+    qint64 borderTotal = 0;
+    const auto addBorder = [&borderHistogram, &borderTotal](int value) {
+        ++borderHistogram[value];
+        ++borderTotal;
+    };
+    for (int x = 0; x < width; ++x) {
+        addBorder(gray.constScanLine(0)[x]);
+        addBorder(gray.constScanLine(height - 1)[x]);
+    }
+    for (int y = 1; y < height - 1; ++y) {
+        addBorder(gray.constScanLine(y)[0]);
+        addBorder(gray.constScanLine(y)[width - 1]);
+    }
+    int borderMedian = middle;
+    qint64 seen = 0;
+    for (int value = 0; value < 256; ++value) {
+        seen += borderHistogram[value];
+        if (seen * 2 >= borderTotal) {
+            borderMedian = value;
+            break;
+        }
+    }
+    // 1) Un marco claro decide solo: el papel ocupa el borde.
+    // 2) Si el marco es ambiguo (recorte pegado a la tinta), decide el
+    //    degradado: el papel es liso y la tinta tiene bordes.
+    bool borderSaysDark = false;
+    if (borderMedian >= middle + 40) {
+        borderSaysDark = true;
+    } else if (borderMedian <= middle - 40) {
+        borderSaysDark = false;
+    } else {
+        double darkGradient = 0.0;
+        double lightGradient = 0.0;
+        qint64 darkCount = 0;
+        qint64 lightCount = 0;
+        for (int y = 0; y + 1 < height; ++y) {
+            const uchar *row = gray.constScanLine(y);
+            const uchar *next = gray.constScanLine(y + 1);
+            for (int x = 0; x + 1 < width; ++x) {
+                const int value = row[x];
+                const double gradient = std::abs(value - row[x + 1])
+                                        + std::abs(value - next[x]);
+                if (value <= middle) {
+                    darkGradient += gradient;
+                    ++darkCount;
+                } else {
+                    lightGradient += gradient;
+                    ++lightCount;
+                }
+            }
+        }
+        const double darkMean = darkCount ? darkGradient / darkCount : 0.0;
+        const double lightMean = lightCount ? lightGradient / lightCount : 1.0;
+        borderSaysDark = darkMean < lightMean;
+    }
+
+    const double span = std::max(1.0, static_cast<double>(lightest - darkest));
+    const auto build = [&](bool darkIsInk) {
+        QImage coverage(width, height, QImage::Format_Grayscale8);
+        for (int y = 0; y < height; ++y) {
+            const uchar *row = gray.constScanLine(y);
+            uchar *out = coverage.scanLine(y);
+            for (int x = 0; x < width; ++x) {
+                const double raw = darkIsInk ? (lightest - row[x]) / span
+                                             : (row[x] - darkest) / span;
+                // El ruido de compresión no debe contar como trazo.
+                const double value = raw <= 0.15 ? 0.0 : std::min(1.0, raw);
+                out[x] = static_cast<uchar>(std::lround(value * 255.0));
+            }
+        }
+        return coverage;
+    };
+    const QImage darkCoverage = build(true);
+    const QImage lightCoverage = build(false);
+
+    // Coherencia de la segmentación: en la lectura correcta las cajas de los
+    // glifos tienen alturas parecidas. En la invertida el papel forma un bloque
+    // único o cajas de altura muy dispar. Esta es la prueba que decide; el
+    // borde y el degradado solo desempatan.
+    struct Reading {
+        int runs = 0;
+        double spread = 9.0;
+    };
+    const auto quality = [](const QImage &coverage) {
+        Reading reading;
+        if (coverage.isNull())
+            return reading;
+        const int width = coverage.width();
+        const int height = coverage.height();
+        std::vector<uchar> ink(static_cast<size_t>(width), 0);
+        for (int x = 0; x < width; ++x) {
+            for (int y = 0; y < height && !ink[x]; ++y)
+                ink[x] = coverage.constScanLine(y)[x] >= 96 ? 1 : 0;
+        }
+        std::vector<double> heights;
+        int index = 0;
+        while (index < width) {
+            while (index < width && !ink[index])
+                ++index;
+            if (index >= width)
+                break;
+            const int start = index;
+            while (index < width && ink[index])
+                ++index;
+            int top = height;
+            int bottom = -1;
+            for (int x = start; x < index; ++x) {
+                for (int y = 0; y < height; ++y) {
+                    if (coverage.constScanLine(y)[x] < 96)
+                        continue;
+                    top = std::min(top, y);
+                    bottom = std::max(bottom, y);
+                }
+            }
+            if (bottom >= top)
+                heights.push_back(static_cast<double>(bottom - top + 1) / height);
+        }
+        reading.runs = static_cast<int>(heights.size());
+        if (heights.size() > 1) {
+            double mean = 0.0;
+            for (double value : heights)
+                mean += value;
+            mean /= heights.size();
+            double variance = 0.0;
+            for (double value : heights)
+                variance += (value - mean) * (value - mean);
+            reading.spread = std::sqrt(variance / heights.size());
+        }
+        return reading;
+    };
+    // Proporción por letra: una línea de N letras mide entre 0,3 y 1,6 veces
+    // su alto por letra. La lectura que se sale de ese rango está invertida
+    // (el papel como tinta da una línea casi cuadrada). Esto rescata recortes
+    // con borde claro, donde el marco engaña a la regla del borde.
+    const auto lineAspect = [](const QImage &coverage) {
+        int left = coverage.width();
+        int right = -1;
+        int top = coverage.height();
+        int bottom = -1;
+        for (int y = 0; y < coverage.height(); ++y) {
+            const uchar *row = coverage.constScanLine(y);
+            for (int x = 0; x < coverage.width(); ++x) {
+                if (row[x] < 96)
+                    continue;
+                left = std::min(left, x);
+                right = std::max(right, x);
+                top = std::min(top, y);
+                bottom = std::max(bottom, y);
+            }
+        }
+        if (right <= left || bottom <= top)
+            return 0.0;
+        return static_cast<double>(right - left + 1) / (bottom - top + 1);
+    };
+    const Reading darkReading = quality(darkCoverage);
+    const Reading lightReading = quality(lightCoverage);
+    const bool darkValid = darkReading.runs >= 3;
+    const bool lightValid = lightReading.runs >= 3;
+    bool useDark = borderSaysDark;
+    if (darkValid != lightValid) {
+        useDark = darkValid;
+    } else if (darkValid && lightValid
+               && std::abs(darkReading.spread - lightReading.spread) > 0.02) {
+        useDark = darkReading.spread < lightReading.spread;
+    }
+    // La lectura correcta aísla un renglón; la invertida deja el recorte
+    // entero como una sola banda (el fondo es tinta y no hay huecos). Si una
+    // lectura recorta a menos del 70% del alto y la otra no, gana la primera.
+    // Solo se aplica cuando el recorte es más alto de lo que pide una línea:
+    // señal de que el OCR juntó dos renglones. En un renglón normal la regla
+    // no entra y no cambia nada.
+    const double expectedHeight = width / static_cast<double>(std::max(1, letters)) / 0.6;
+    const bool tallCrop = letters >= 6 && height > expectedHeight * 1.6;
+    if (tallCrop) {
+        const int darkTrim = trimToDominantLine(darkCoverage).height();
+        const int lightTrim = trimToDominantLine(lightCoverage).height();
+        const bool darkSelective = darkTrim * 10 < height * 7;
+        const bool lightSelective = lightTrim * 10 < height * 7;
+        if (darkSelective != lightSelective)
+            useDark = darkSelective;
+    }
+    if (tallCrop) {
+        const double perLetter = 0.6;
+        const auto distance = [letters, perLetter](double aspect) {
+            if (aspect <= 0.0)
+                return 9.0;
+            return std::abs(std::log(aspect / letters / perLetter));
+        };
+        const double darkDistance = distance(lineAspect(trimToDominantLine(darkCoverage)));
+        const double lightDistance = distance(lineAspect(trimToDominantLine(lightCoverage)));
+        if (std::abs(darkDistance - lightDistance) > 0.35)
+            useDark = darkDistance < lightDistance;
+    }
+    return useDark ? darkCoverage : pruneBorderComponents(lightCoverage);
+}
+
+void soften(QImage &image);
+
+/// Elimina los manchones y halos de fondo que no son letras.
+///
+/// En rótulos pequeños sobre ilustraciones (una marca de agua, una
+/// onomatopeya sobre un fondo de color) el umbral de tinta también captura
+/// brillos y degradados del fondo, aunque sean tenues. Se separan por
+/// componentes conexos: se quitan los que no tienen tinta fuerte y los que
+/// tocan el borde siendo anchos o planos (un glifo cortado por el borde es
+/// alto y estrecho). Así el mapa de tinta conserva solo las letras y su
+/// antialias inmediato.
+QImage pruneBorderComponents(const QImage &coverage)
+{
+    const int width = coverage.width();
+    const int height = coverage.height();
+    if (width < 2 || height < 2)
+        return coverage;
+
+    const int count = width * height;
+    std::vector<uchar> seen(static_cast<size_t>(count), 0);
+    std::vector<int> stack;
+    std::vector<int> component;
+    stack.reserve(static_cast<size_t>(count));
+    QImage result = coverage;
+    for (int y = 0; y < height; ++y) {
+        const uchar *row = coverage.constScanLine(y);
+        for (int x = 0; x < width; ++x) {
+            const int start = y * width + x;
+            if (seen[start] || row[x] < 24)
+                continue;
+            seen[start] = 1;
+            stack.clear();
+            component.clear();
+            stack.push_back(start);
+            int left = x;
+            int right = x;
+            int top = y;
+            int bottom = y;
+            bool hasStrongInk = false;
+            while (!stack.empty()) {
+                const int index = stack.back();
+                stack.pop_back();
+                component.push_back(index);
+                const int cx = index % width;
+                const int cy = index / width;
+                if (coverage.constScanLine(cy)[cx] >= 96)
+                    hasStrongInk = true;
+                left = std::min(left, cx);
+                right = std::max(right, cx);
+                top = std::min(top, cy);
+                bottom = std::max(bottom, cy);
+                const auto visit = [&](int nx, int ny) {
+                    const int next = ny * width + nx;
+                    if (!seen[next] && coverage.constScanLine(ny)[nx] >= 24) {
+                        seen[next] = 1;
+                        stack.push_back(next);
+                    }
+                };
+                if (cx > 0)
+                    visit(cx - 1, cy);
+                if (cx + 1 < width)
+                    visit(cx + 1, cy);
+                if (cy > 0)
+                    visit(cx, cy - 1);
+                if (cy + 1 < height)
+                    visit(cx, cy + 1);
+            }
+            const bool touchesBorder = left == 0 || top == 0 || right == width - 1
+                                       || bottom == height - 1;
+            const int boxWidth = right - left + 1;
+            const int boxHeight = bottom - top + 1;
+            const bool looksLikeGlyph = boxHeight * 100 >= height * 45
+                                        && boxHeight * 100 < height * 92
+                                        && boxWidth <= boxHeight * 115 / 100;
+            if (hasStrongInk && (!touchesBorder || looksLikeGlyph))
+                continue;
+            for (int index : component)
+                result.scanLine(index / width)[index % width] = 0;
+        }
+    }
+    return result;
+}
+
+/// Recorta al trazo, normaliza la altura y conserva la proporción.
+///
+/// Estirar la muestra a un marco fijo (lo que hacía el comparador anterior)
+/// borra la diferencia entre letras anchas y estrechas; aquí solo se escala.
+InkShape shapeFromCoverage(const QImage &coverage, int targetHeight, bool thinInk = false)
+{
+    InkShape shape;
+    if (coverage.isNull())
+        return shape;
+
+    const int width = coverage.width();
+    const int height = coverage.height();
+    int left = width;
+    int top = height;
+    int right = -1;
+    int bottom = -1;
+    double inkSum = 0.0;
+    for (int y = 0; y < height; ++y) {
+        const uchar *row = coverage.constScanLine(y);
+        for (int x = 0; x < width; ++x) {
+            if (row[x] < 96)
+                continue;
+            left = std::min(left, x);
+            right = std::max(right, x);
+            top = std::min(top, y);
+            bottom = std::max(bottom, y);
+            inkSum += row[x] / 255.0;
+        }
+    }
+    if (right < left || bottom < top)
+        return shape;
+
+    const QRect box(QPoint(left, top), QPoint(right, bottom));
+    // Un trazo vertical fino (ㅣ, ㅏ, una barra de kanji o de kana) puede medir
+    // un píxel de ancho y sigue siendo una forma válida del glifo. En latín se
+    // mantiene el mínimo de 2 px para no cambiar la calibración ya medida.
+    if (box.width() < (thinInk ? 1 : 2) || box.height() < 3)
+        return shape;
+
+    const QImage cropped = coverage.copy(box);
+    shape.nativeHeight = cropped.height();
+    shape.aspect = static_cast<double>(cropped.width()) / cropped.height();
+    shape.density = inkSum / (static_cast<double>(cropped.width()) * cropped.height());
+    if (shape.density < 0.02)
+        return shape;
+
+    const int scaledWidth = std::max(2, qRound(targetHeight * shape.aspect));
+    shape.coverage = cropped.scaled(scaledWidth, targetHeight, Qt::IgnoreAspectRatio,
+                                    Qt::SmoothTransformation);
+    shape.soft = shape.coverage;
+    soften(shape.soft);
+    shape.valid = true;
+    return shape;
+}
+
+/// Suaviza el mapa con una pasada [1 2 1]/4.
+///
+/// Da tolerancia de aproximadamente un píxel sin engordar el trazo ni perder
+/// rasgos: comparar cubiertas suavizadas es mucho más estricto que contar
+/// aciertos binarios con vecindad de 1 px.
+void soften(QImage &image)
+{
+    if (image.isNull())
+        return;
+    const int width = image.width();
+    const int height = image.height();
+    QImage out(width, height, QImage::Format_Grayscale8);
+    for (int y = 0; y < height; ++y) {
+        const uchar *row = image.constScanLine(y);
+        const uchar *above = image.constScanLine(std::max(0, y - 1));
+        const uchar *below = image.constScanLine(std::min(height - 1, y + 1));
+        uchar *dst = out.scanLine(y);
+        for (int x = 0; x < width; ++x) {
+            const int xl = std::max(0, x - 1);
+            const int xr = std::min(width - 1, x + 1);
+            const int sum = row[xl] + 2 * row[x] + row[xr]
+                          + above[xl] + 2 * above[x] + above[xr]
+                          + below[xl] + 2 * below[x] + below[xr];
+            dst[x] = static_cast<uchar>(sum / 16);
+        }
+    }
+    image = out;
+}
+
+/// Correlación de Pearson entre dos mapas, probando desplazamientos
+/// horizontales pequeños.
+///
+/// Vale 1 solo si la distribución de tinta coincide; una fuente con letras
+/// más anchas, más finas o con otra estructura baja. El lienzo común es el
+/// ancho mayor, así que una diferencia de proporción también penaliza.
+double shapeCorrelation(const QImage &a, const QImage &b, int maxShift = -1)
+{
+    if (a.isNull() || b.isNull() || a.height() != b.height())
+        return 0.0;
+
+    const int height = a.height();
+    double best = 0.0;
+    // En una línea larga, una diferencia mínima de espaciado entre letras
+    // desplaza varios píxeles el centro de la forma. El margen crece con el
+    // ancho (hasta 8 px a 32 px de alto), no con el tamaño del glifo.
+    if (maxShift < 0)
+        maxShift = std::clamp(std::max(a.width(), b.width()) / 64, 3, 8);
+    const int verticalShift = std::min(2, height / 8);
+    // La media y la desviación se calculan dentro del mismo solape que el
+    // producto: antes se restaban medias de todo el lienzo a una suma que
+    // solo cubría el solape, y la correlación salía negativa (0) aunque las
+    // dos formas fueran casi iguales.
+    for (int dy = -verticalShift; dy <= verticalShift; ++dy) {
+        for (int shift = -maxShift; shift <= maxShift; ++shift) {
+            double sumA = 0.0;
+            double sumB = 0.0;
+            double squaresA = 0.0;
+            double squaresB = 0.0;
+            double dot = 0.0;
+            qint64 count = 0;
+            for (int y = 0; y < height; ++y) {
+                const int sourceY = y - dy;
+                if (sourceY < 0 || sourceY >= b.height())
+                    continue;
+                const uchar *rowA = a.constScanLine(y);
+                const uchar *rowB = b.constScanLine(sourceY);
+                const int from = std::max(0, -shift);
+                const int to = std::min(a.width(), b.width() - shift);
+                for (int x = from; x < to; ++x) {
+                    const double valueA = rowA[x];
+                    const double valueB = rowB[x + shift];
+                    sumA += valueA;
+                    sumB += valueB;
+                    squaresA += valueA * valueA;
+                    squaresB += valueB * valueB;
+                    dot += valueA * valueB;
+                    ++count;
+                }
+            }
+            if (count < 8)
+                continue;
+            const double n = static_cast<double>(count);
+            const double varianceA = squaresA - sumA * sumA / n;
+            const double varianceB = squaresB - sumB * sumB / n;
+            if (varianceA <= 1e-9 || varianceB <= 1e-9) {
+                // Un trazo vertical fino (ㅣ, ㅏ, una barra de kanji) se
+                // normaliza a una columna plana: no tiene varianza y la
+                // correlación no está definida. Dos trazos planos son la
+                // misma forma; uno plano contra otro con relieve no lo es.
+                if (varianceA <= 1e-9 && varianceB <= 1e-9)
+                    best = 1.0;
+                continue;
+            }
+            const double correlation =
+                (dot - sumA * sumB / n) / std::sqrt(varianceA * varianceB);
+            best = std::max(best, correlation);
+        }
+    }
+    return std::clamp(best, 0.0, 1.0);
+}
+
+/// Similitud de forma entre dos muestras ya normalizadas.
+///
+/// La correlación mide dónde está la tinta; la proporción y la densidad
+/// separan letras que se solapan mucho pero no son la misma (una «m» contra
+/// «rn», una negrita contra una redonda).
+double compareShapes(const InkShape &a, const InkShape &b)
+{
+    if (!a.valid || !b.valid)
+        return 0.0;
+    double correlation = shapeCorrelation(a.soft, b.soft);
+    const double aspectAgreement = std::exp(-0.8 * std::abs(std::log(a.aspect / b.aspect)));
+    const double densityAgreement = std::exp(-0.5 * std::abs(std::log(a.density / b.density)));
+    if (correlation <= 0.0 && (a.coverage.width() <= 3 || b.coverage.width() <= 3)) {
+        // Un trazo de 1-2 px normalizado no deja un mapa con el que correlacionar
+        // (una barra vertical es una columna plana). Se compara como barra: la
+        // proporción y la densidad ya están en los factores de abajo.
+        correlation = 0.70;
+    }
+    return correlation * std::sqrt(aspectAgreement * densityAgreement);
+}
+
+/// Un tramo horizontal de tinta, con extremos inclusivos.
+struct InkRun {
+    int start = 0;
+    int end = 0;
+};
+
+/// Tramos de columnas con tinta separados por al menos `minimumGap` columnas.
+///
+/// `inkLevel` exige una cobertura clara: el gris tenue de compresión o de
+/// antialias entre letras no debe unirlas en un solo tramo.
+QVector<InkRun> inkRuns(const QImage &coverage, int minimumGap, int inkLevel = 170)
+{
+    QVector<InkRun> runs;
+    if (coverage.isNull())
+        return runs;
+
+    const int width = coverage.width();
+    const int height = coverage.height();
+    std::vector<uchar> ink(static_cast<size_t>(width), 0);
+    for (int x = 0; x < width; ++x) {
+        for (int y = 0; y < height; ++y) {
+            if (coverage.constScanLine(y)[x] >= inkLevel) {
+                ink[x] = 1;
+                break;
+            }
+        }
+    }
+
+    int index = 0;
+    while (index < width) {
+        while (index < width && !ink[index])
+            ++index;
+        if (index >= width)
+            break;
+        const int start = index;
+        int lastInk = index;
+        int blank = 0;
+        while (index < width) {
+            if (ink[index]) {
+                lastInk = index;
+                blank = 0;
+            } else if (++blank >= minimumGap) {
+                break;
+            }
+            ++index;
+        }
+        runs.append({start, lastInk});
+    }
+    return runs;
+}
+
+/// Medidas globales de una muestra, no de cada trazo.
+///
+/// `slant` es la tangente de la inclinación de la línea (cuánto se desplaza la
+/// tinta hacia la derecha al subir), `weight` la tinta media dentro de las
+/// cajas de los trazos y las dos irregularidades comparan cada letra con la
+/// mediana de la muestra.
+double median(QVector<double> values)
+{
+    if (values.isEmpty())
+        return 0.0;
+    const int middle = values.size() / 2;
+    std::nth_element(values.begin(), values.begin() + middle, values.end());
+    const double upper = values.at(middle);
+    if (values.size() % 2 == 1)
+        return upper;
+    std::nth_element(values.begin(), values.begin() + middle - 1, values.end());
+    return (values.at(middle - 1) + upper) / 2.0;
+}
+
+/// Inclinación de la línea, como tangente del ángulo.
+///
+/// Se compara el centro de tinta de la mitad superior con el de la inferior:
+/// en una muestra inclinada la parte alta se desplaza a la derecha de forma
+/// proporcional a la altura. El regresionar fila por fila daba valores
+/// absurdos, porque las filas extremas las ocupan unas pocas letras.
+double slantFromCoverage(const QImage &coverage)
+{
+    if (coverage.isNull())
+        return 0.0;
+    int top = coverage.height();
+    int bottom = -1;
+    for (int y = 0; y < coverage.height(); ++y) {
+        const uchar *row = coverage.constScanLine(y);
+        for (int x = 0; x < coverage.width(); ++x) {
+            if (row[x] < 96)
+                continue;
+            top = std::min(top, y);
+            bottom = std::max(bottom, y);
+            break;
+        }
+    }
+    if (bottom - top < 6)
+        return 0.0;
+    const int middle = (top + bottom) / 2;
+
+    auto centreOf = [&coverage](int from, int to) {
+        double mass = 0.0;
+        double momentX = 0.0;
+        double momentY = 0.0;
+        for (int y = from; y <= to; ++y) {
+            const uchar *row = coverage.constScanLine(y);
+            for (int x = 0; x < coverage.width(); ++x) {
+                mass += row[x];
+                momentX += row[x] * x;
+                momentY += row[x] * y;
+            }
+        }
+        return std::pair<double, double>(momentX / std::max(1.0, mass), momentY / std::max(1.0, mass));
+    };
+    const auto upper = centreOf(top, middle);
+    const auto lower = centreOf(middle + 1, bottom);
+    const double deltaY = lower.second - upper.second;
+    // En una línea muy ancha y baja el centro de tinta se mueve por la
+    // distribución de las letras, no por la inclinación: la medida sale
+    // absurda (tangentes de 1,5). Ahí no se informa inclinación; el filtro no
+    // debe descartar itálicas reales por un dato que no es fiable.
+    if (deltaY < std::max(1.0, coverage.height() * 0.15))
+        return 0.0;
+    const double slant = (upper.first - lower.first) / deltaY;
+    if (std::abs(slant) > 1.0)
+        return 0.0;
+    return slant;
+}
+
+/// Muestras de un bloque: la línea completa y cada trazo separado.
+///
+/// No se exige que el número de trazos coincida con el de caracteres: dos
+/// letras pueden tocarse y un punto puede separarse. La correspondencia entre
+/// ambos lados se resuelve después por alineamiento en orden.
+struct TextStats {
+    double slant = 0.0;
+    double weight = 0.0;
+    bool valid = false;
+};
+
+struct TextShapes {
+    InkShape line;
+    QVector<InkShape> runs;
+    TextStats stats;
+};
+
+/// Caja real de tinta de un tramo: la base de cada letra solo se puede medir
+/// si se conoce su altura, no la de la banda completa del recorte.
+QRect inkBox(const QImage &coverage, int start, int end)
+{
+    int left = end;
+    int right = start;
+    int top = coverage.height();
+    int bottom = -1;
+    for (int x = start; x <= end && x < coverage.width(); ++x) {
+        for (int y = 0; y < coverage.height(); ++y) {
+            if (coverage.constScanLine(y)[x] < 96)
+                continue;
+            left = std::min(left, x);
+            right = std::max(right, x);
+            top = std::min(top, y);
+            bottom = std::max(bottom, y);
+        }
+    }
+    if (right < left || bottom < top)
+        return {};
+    return QRect(QPoint(left, top), QPoint(right, bottom));
+}
+
+/// Grosor e inclinación: los dos atributos que un rótulo puede compartir con
+/// su sustituto cuando la forma exacta ya no se distingue a 20 px.
+TextStats measureText(const QImage &coverage, const QVector<QRect> &boxes,
+                      const QVector<InkShape> &shapes)
+{
+    TextStats stats;
+    if (boxes.size() < 2 || boxes.size() != shapes.size())
+        return stats;
+
+    double ink = 0.0;
+    double area = 0.0;
+    for (int index = 0; index < boxes.size(); ++index) {
+        const QRect &box = boxes.at(index);
+        const double boxArea = static_cast<double>(box.width()) * box.height();
+        ink += shapes.at(index).density * boxArea;
+        area += boxArea;
+    }
+    if (area <= 0.0)
+        return stats;
+
+    stats.weight = ink / area;
+    stats.slant = slantFromCoverage(coverage);
+    stats.valid = true;
+    return stats;
+}
+
+/// Deja un solo renglón: la banda de tinta que cruza el centro del recorte.
+///
+/// Las cajas del OCR de dos renglones seguidos se solapan; el recorte de la
+/// segunda línea arrastra la parte baja de la primera y la comparación mide
+/// dos textos a la vez. Se elige la banda que contiene el centro (la caja está
+/// centrada en su línea) y, si el centro cae en un hueco, la de más tinta.
+QImage trimToDominantLine(const QImage &coverage)
+{
+    if (coverage.isNull())
+        return coverage;
+    const int width = coverage.width();
+    const int height = coverage.height();
+    if (height <= 3)
+        return coverage;
+
+    QVector<int> ink(height, 0);
+    for (int y = 0; y < height; ++y) {
+        const uchar *row = coverage.constScanLine(y);
+        int count = 0;
+        for (int x = 0; x < width; ++x)
+            count += row[x] >= 96 ? 1 : 0;
+        ink[y] = count;
+    }
+
+    // Una fila con muy poca tinta es ruido de fondo, no texto: así una foto
+    // oscura detrás de la letra no impide separar dos renglones.
+    int maxInk = 1;
+    for (int value : ink)
+        maxInk = std::max(maxInk, value);
+    // Umbral bajo: el rabo de una sola «p» o la cola de una «y» tiene muy poca
+    // tinta por fila y con un corte alto se perdía, cambiando la proporción de
+    // la línea. El ruido de fondo ya quedó fuera en coverageFromImage.
+    const int rowFloor = std::max(1, maxInk / 150);
+    // Huecos de pocas filas (punto de la i, acentos) no separan renglones.
+    const int gap = std::max(1, height / 20);
+    struct Band {
+        int top = 0;
+        int bottom = 0;
+        qint64 mass = 0;
+    };
+    QVector<Band> bands;
+    int top = -1;
+    int empty = 0;
+    for (int y = 0; y < height; ++y) {
+        if (ink[y] >= rowFloor) {
+            if (top < 0)
+                top = y;
+            empty = 0;
+        } else if (top >= 0 && ++empty > gap) {
+            Band band;
+            band.top = top;
+            band.bottom = y - empty;
+            for (int k = band.top; k <= band.bottom; ++k)
+                band.mass += ink[k];
+            bands.append(band);
+            top = -1;
+            empty = 0;
+        }
+    }
+    if (top >= 0) {
+        Band band;
+        band.top = top;
+        band.bottom = height - 1 - empty;
+        for (int k = band.top; k <= band.bottom; ++k)
+            band.mass += ink[k];
+        bands.append(band);
+    }
+    if (bands.isEmpty())
+        return coverage;
+    // Una sola banda que ya llena el recorte es un renglón limpio: podarlo al
+    // trazo cambiaría su alto real y bajaría la nota de un recorte que ya
+    // estaba bien. Solo se poda si hay varias bandas (dos renglones solapados)
+    // o si sobra mucho margen alrededor del texto.
+    if (bands.size() == 1) {
+        const int bandHeight = bands.first().bottom - bands.first().top + 1;
+        if (bandHeight * 5 >= height * 4)
+            return coverage;
+    }
+    if (qEnvironmentVariableIsSet("ET_FONT_DEBUG")) {
+        if (height <= 40) {
+            fprintf(stdout, "FILAS h=%d floor=%d:", height, rowFloor);
+            for (int y = 0; y < height; ++y)
+                fprintf(stdout, " %d", ink[y]);
+            fprintf(stdout, "\n");
+        }
+        fprintf(stdout, "BANDAS h=%d:", height);
+        for (const Band &band : bands)
+            fprintf(stdout, " [%d..%d m=%lld]", band.top, band.bottom,
+                    static_cast<long long>(band.mass));
+        fprintf(stdout, "\n");
+    }
+
+    const int middle = height / 2;
+    const Band *chosen = nullptr;
+    for (const Band &band : bands) {
+        if (middle >= band.top && middle <= band.bottom) {
+            chosen = &band;
+            break;
+        }
+    }
+    if (!chosen) {
+        chosen = &bands.first();
+        for (const Band &band : bands) {
+            if (band.mass > chosen->mass)
+                chosen = &band;
+        }
+    }
+    if (chosen->top <= 0 && chosen->bottom >= height - 1)
+        return coverage;
+    return coverage.copy(0, chosen->top, width, chosen->bottom - chosen->top + 1);
+}
+
+/// `trimLine` solo se usa con el recorte de la imagen: los renders de las
+/// candidatas se miden enteros, porque podarles el alto cambiaría la forma que
+/// se compara y la nota dependería del recorte, no de la fuente.
+TextShapes analyzeCoverage(const QImage &coverage, int glyphHeight, bool trimLine = false,
+                           int inkLevel = 170, bool thinInk = false)
+{
+    TextShapes shapes;
+    const QImage lineCoverage = trimLine ? trimToDominantLine(coverage) : coverage;
+    shapes.line = shapeFromCoverage(lineCoverage, kLineHeight);
+    if (!shapes.line.valid)
+        return shapes;
+
+    QVector<QRect> boxes;
+    for (const InkRun &run : inkRuns(lineCoverage, 1, inkLevel))
+    {
+        const QRect box = inkBox(lineCoverage, run.start, run.end);
+        if (box.isEmpty())
+            continue;
+        const InkShape glyph = shapeFromCoverage(lineCoverage.copy(box), glyphHeight, thinInk);
+        if (!glyph.valid)
+            continue;
+        shapes.runs.append(glyph);
+        boxes.append(box);
+    }
+    shapes.stats = measureText(lineCoverage, boxes, shapes.runs);
+    return shapes;
+}
+
+/// Alineamiento en orden entre los trazos de un recorte y los de un render.
+///
+/// Compara el i-ésimo trazo con el j-ésimo solo si el orden se conserva, y
+/// permite saltar trazos de cualquiera de los dos lados: así un punto unido a
+/// una letra o una letra partida no desplazan toda la comparación. La
+/// puntuación es la similitud media por trazo, penalizando los saltos.
+double alignRuns(const QVector<InkShape> &a, const QVector<InkShape> &b)
+{
+    const int n = a.size();
+    const int m = b.size();
+    if (n < 2 || m < 2)
+        return -1.0;
+
+    constexpr double kGapPenalty = -0.30;
+    std::vector<std::vector<double>> table(
+        static_cast<size_t>(n) + 1, std::vector<double>(static_cast<size_t>(m) + 1, -1e9));
+    table[0][0] = 0.0;
+    for (int i = 0; i <= n; ++i) {
+        for (int j = 0; j <= m; ++j) {
+            if (i == 0 && j == 0)
+                continue;
+            double best = -1e9;
+            if (i > 0 && j > 0) {
+                // La correspondencia solo se busca cerca de la posición
+                // proporcional: dos textos del mismo largo no pueden tener el
+                // trazo 3 junto al 12.
+                const double expected = static_cast<double>(j) * n / m;
+                if (std::abs(expected - i) < 4.0)
+                    best = table[i - 1][j - 1] + compareShapes(a.at(i - 1), b.at(j - 1));
+            }
+            if (i > 0)
+                best = std::max(best, table[i - 1][j] + kGapPenalty);
+            if (j > 0)
+                best = std::max(best, table[i][j - 1] + kGapPenalty);
+            table[i][j] = best;
+        }
+    }
+    if (table[n][m] <= -1e8)
+        return -1.0;
+    return std::clamp(table[n][m] / std::max(n, m), 0.0, 1.0);
+}
+
+/// Fuentes de iconos: dibujan pictogramas aunque respondan a las letras y su
+/// «proporción de texto» parece válida, así que hay que excluirlas a mano.
+bool isIconFamily(const QString &family)
+{
+    static const QSet<QString> icons = {
+        QStringLiteral("segoe mdl2 assets"),
+        QStringLiteral("segoe fluent icons"),
+        QStringLiteral("hololens mdl2 assets"),
+        QStringLiteral("segoe ui emoji"),
+        QStringLiteral("segoe ui symbol"),
+        QStringLiteral("wingdings"),
+        QStringLiteral("wingdings 2"),
+        QStringLiteral("wingdings 3"),
+        QStringLiteral("webdings"),
+        QStringLiteral("marlett"),
+        QStringLiteral("symbol"),
+        QStringLiteral("bookshelf symbol 7"),
+    };
+    const QString normalized = family.trimmed().toLower();
+    if (icons.contains(normalized))
+        return true;
+    // Algunas fuentes de pictogramas que se hacen pasar por letras (lengua de
+    // signos, dingbats, emojis) dibujan manos o símbolos en lugar de glifos y
+    // a pequeño tamaño pueden colarse en la comparación de forma.
+    static const QStringList fragments = {
+        QStringLiteral("signlanguage"), QStringLiteral("sign language"),
+        QStringLiteral("dingbat"),       QStringLiteral("wingding"),
+        QStringLiteral("webding"),        QStringLiteral("emoji"),
+        QStringLiteral("material icons"), QStringLiteral("font awesome"),
+        QStringLiteral("icomoon"),        QStringLiteral("symbola"),
+    };
+    for (const QString &fragment : fragments) {
+        if (normalized.contains(fragment))
+            return true;
+    }
+    return false;
+}
+
+/// Familias genéricas de Qt. No son una tipografía instalada: QFont las
+/// resuelve a la fuente por defecto. En Windows «SansSerif» es además la fuente
+/// de mapa de bits de MS Sans Serif; al dibujarla Qt usa otra fuente, así que su
+/// forma copia la del sistema y puntúa alto sin ser una candidata real.
+bool isGenericFamily(const QString &family)
+{
+    static const QSet<QString> generic = {
+        QStringLiteral("sansserif"), QStringLiteral("serif"),
+        QStringLiteral("monospace"), QStringLiteral("cursive"),
+        QStringLiteral("fantasy"),   QStringLiteral("system"),
+    };
+    return generic.contains(family.trimmed().toLower());
+}
+
+/// Familias nombradas en ET_FONT_PROBE, para diagnóstico.
+bool probedFamily(const QString &family)
+{
+    static const QStringList list = [] {
+        return QString::fromLocal8Bit(qgetenv("ET_FONT_PROBE"))
+            .split(QLatin1Char(';'), Qt::SkipEmptyParts);
+    }();
+    return list.contains(family);
+}
+
+/// Forma del contorno: cuántos nodos lo definen y cuánto mide.
+///
+/// Una fuente trazada a mano se dibuja con muchos puntos de control para el
+/// recorrido que tiene; una grotesca constructiva usa pocos. Normalizar por
+/// longitud evita que los serifs, que alargan el contorno, parezcan manos.
+struct OutlineStats {
+    int nodes = 0;
+    double length = 0.0;
+};
+
+OutlineStats outlineStats(const QString &family, const QString &style, const QString &text)
+{
+    QFont font = QFontDatabase::font(family, style, 12);
+    font.setPixelSize(96);
+    QPainterPath path;
+    path.addText(0, 0, font, text);
+
+    OutlineStats stats;
+    stats.nodes = path.elementCount();
+    QPointF previous;
+    for (int index = 0; index < stats.nodes; ++index) {
+        const QPainterPath::Element element = path.elementAt(index);
+        const QPointF point(element.x, element.y);
+        if (element.type != QPainterPath::MoveToElement)
+            stats.length += std::hypot(point.x() - previous.x(), point.y() - previous.y());
+        previous = point;
+    }
+    return stats;
+}
+
+/// Reparte un rango de trabajo entre varios hilos.
+///
+/// El comparador mide estilos independientes entre sí, así que el reparto no
+/// cambia el resultado: cada índice escribe su propio hueco. Se limita a cuatro
+/// hilos porque el hilo de la interfaz ya repinta y no conviene saturar el
+/// equipo en un portátil.
+template <typename Fn>
+void parallelFor(size_t count, Fn work)
+{
+    if (count < 32)
+        return work(size_t(0), count);
+    const unsigned hardware = std::thread::hardware_concurrency();
+    const size_t workers = std::clamp<size_t>(hardware > 0 ? hardware : 1, 1, 8);
+    if (workers == 1)
+        return work(size_t(0), count);
+
+    const size_t chunk = (count + workers - 1) / workers;
+    std::vector<std::thread> pool;
+    pool.reserve(workers - 1);
+    for (size_t worker = 1; worker < workers; ++worker) {
+        const size_t begin = std::min(count, worker * chunk);
+        const size_t end = std::min(count, begin + chunk);
+        if (begin >= end)
+            break;
+        pool.emplace_back(work, begin, end);
+    }
+    work(size_t(0), std::min(count, chunk));
+    for (std::thread &thread : pool)
+        thread.join();
+}
+
+/// ¿El texto usa escritura china, japonesa o coreana?
+///
+/// Incluye kana, ideogramas, hangul, jamo y signos de ancho completo. En esas
+/// escrituras no sirve el filtro de clase pensado para latín (rotulación a mano
+/// frente a grotesca) ni la estimación de inclinación por centro de tinta.
+bool usesCjkScript(const QString &text)
+{
+    for (uint codePoint : text.toUcs4()) {
+        if ((codePoint >= 0x1100 && codePoint <= 0x11FF)      // jamo coreano
+            || (codePoint >= 0x2E80 && codePoint <= 0x9FFF)   // kana, hangul, CJK
+            || (codePoint >= 0xA960 && codePoint <= 0xA97F)
+            || (codePoint >= 0xAC00 && codePoint <= 0xD7FF)   // sílabas hangul
+            || (codePoint >= 0xF900 && codePoint <= 0xFAFF)   // ideogramas compat.
+            || (codePoint >= 0xFE30 && codePoint <= 0xFE4F)
+            || (codePoint >= 0xFF00 && codePoint <= 0xFFEF)   // ancho completo
+            || (codePoint >= 0x20000 && codePoint <= 0x2FA1F))
+            return true;
+    }
+    return false;
+}
+
+/// ¿La fuente contiene de verdad todos los caracteres del texto?
+///
+/// QFontMetricsF::inFont devuelve true para letras CJK aunque la fuente no las
+/// tenga: Windows las resuelve enlazando otra fuente. Eso dejaba pasar cientos
+/// de fuentes latinas que luego se rasterizaban con una fuente sustituta y
+/// tardaban minutos. QRawFont consulta la fuente real.
+bool fontHasGlyphs(const QFont &font, const QVector<uint> &codePoints,
+                   const QString &uniqueChars)
+{
+    const QRawFont raw = QRawFont::fromFont(font);
+    if (raw.isValid()) {
+        for (uint codePoint : codePoints) {
+            if (!raw.supportsCharacter(codePoint))
+                return false;
+        }
+        return true;
+    }
+    const QFontMetricsF metrics(font);
+    for (const QChar ch : uniqueChars) {
+        if (!metrics.inFont(ch))
+            return false;
+    }
+    return true;
+}
+
+/// Columna vertical girada en sentido antihorario: lo que se lee de arriba
+/// abajo queda de izquierda a derecha, con los glifos en el mismo giro que la
+/// candidata. Se usa el mismo giro en el recorte y en el render.
+QImage rotateForVertical(const QImage &image)
+{
+    return image.transformed(QTransform().rotate(-90));
+}
+
+/// Rasteriza el texto con una fuente del sistema a una altura de tinta dada.
+/// En vertical dibuja la columna real (glifos upright apilados de arriba abajo)
+/// y la gira en el mismo sentido que el recorte.
+QImage renderCandidate(const QString &family, const QString &style, const QString &text,
+                       int inkHeight, bool vertical = false)
+{
+    QFont font = QFontDatabase::font(family, style, 12);
+    // Renderizar en grande y reducir después reduce el ruido del hinting: la
+    // forma comparada es la de la fuente, no la de un tamaño concreto.
+    font.setStyleStrategy(QFont::PreferAntialias);
+    font.setHintingPreference(QFont::PreferNoHinting);
+    font.setPixelSize(160);
+
+    if (vertical) {
+        // En una columna vertical la altura de tinta que se mide es el ancho de
+        // los glifos (la columna girada es un renglón horizontal): se escala la
+        // fuente para que el glifo más ancho mida `inkHeight`.
+        const QFontMetricsF big(font);
+        double widest = 1.0;
+        for (const QChar ch : text) {
+            if (ch.isSpace())
+                continue;
+            widest = std::max(widest, big.tightBoundingRect(QString(ch)).width());
+        }
+        font.setPixelSize(std::clamp(qRound(160.0 * inkHeight / widest), 16, 600));
+        const QFontMetricsF metrics(font);
+        QString chars;
+        for (const QChar ch : text) {
+            if (!ch.isSpace())
+                chars.append(ch);
+        }
+        if (chars.isEmpty())
+            return {};
+        // Avance vertical = casi un cuerpo por carácter, como en tategaki.
+        const double advance = font.pixelSize() * 1.05;
+        double maxWidth = 1.0;
+        double maxHeight = 1.0;
+        for (const QChar ch : chars) {
+            const QRectF b = metrics.tightBoundingRect(QString(ch));
+            maxWidth = std::max(maxWidth, b.width());
+            maxHeight = std::max(maxHeight, b.height());
+        }
+        const double margin = 12.0;
+        const int width = std::max(8, static_cast<int>(std::ceil(maxWidth + 2.0 * margin)));
+        const int height = std::max(8, static_cast<int>(std::ceil(
+            (chars.size() - 1) * advance + maxHeight + 2.0 * margin)));
+        QImage canvas(width, height, QImage::Format_Grayscale8);
+        canvas.fill(255);
+        QPainter painter(&canvas);
+        painter.setFont(font);
+        painter.setPen(Qt::black);
+        const double centerX = width / 2.0;
+        double top = margin;
+        for (const QChar ch : chars) {
+            const QString single(ch);
+            const QRectF b = metrics.tightBoundingRect(single);
+            painter.drawText(QPointF(centerX - b.center().x(), top - b.top()), single);
+            top += advance;
+        }
+        painter.end();
+        return rotateForVertical(canvas);
+    }
+
+    const double unit = QFontMetricsF(font).tightBoundingRect(text).height();
+    // El mapa se normaliza después a 24 px de alto: por encima de 600 px de
+    // cuerpo no se gana forma y se paga en píxeles recorridos.
+    font.setPixelSize(std::clamp(qRound(160.0 * inkHeight / std::max(1.0, unit)), 16, 600));
+
+    const QFontMetricsF metrics(font);
+    const QRectF bounds = metrics.boundingRect(text);
+    const int width = std::max(8, static_cast<int>(std::ceil(bounds.width())) + 24);
+    const int height = std::max(8, static_cast<int>(std::ceil(bounds.height())) + 24);
+    QImage canvas(width, height, QImage::Format_Grayscale8);
+    canvas.fill(255);
+
+    QPainter painter(&canvas);
+    painter.setFont(font);
+    painter.setPen(Qt::black);
+    painter.drawText(QPointF(12.0 - bounds.left(), 14.0 - bounds.top()), text);
+    painter.end();
+    return canvas;
+}
+
+} // namespace
+
+namespace {
+
+/// Registra en el proceso las fuentes de una carpeta, sin instalar nada.
+/// Es la vía de la biblioteca propia del usuario: la app no copia los
+/// archivos, solo los abre mientras dura la sesión.
+struct LoadedFonts {
+    QVector<int> ids;
+    int files = 0;
+    int families = 0;
+    QSet<QString> familiesSet;
+    QStringList familiesNames;
+};
+
+void loadFontDirectory(const QString &root, LoadedFonts *loaded)
+{
+    const QStringList filters{QStringLiteral("*.ttf"), QStringLiteral("*.otf"),
+                              QStringLiteral("*.ttc")};
+    QDirIterator files(root, filters, QDir::Files, QDirIterator::Subdirectories);
+    while (files.hasNext()) {
+        const int id = QFontDatabase::addApplicationFont(files.next());
+        if (id < 0)
+            continue;
+        loaded->ids.append(id);
+        ++loaded->files;
+        const QStringList fams = QFontDatabase::applicationFontFamilies(id);
+        loaded->families += fams.size();
+        for (const QString &fam : fams) {
+            loaded->familiesSet.insert(fam);
+            loaded->familiesNames.append(fam);
+        }
+    }
+}
+
+/// Firma del contenido de las carpetas del usuario: ruta, tamaño y fecha de
+/// cada archivo. Si algo cambia, el índice guardado se descarta.
+QByteArray folderSignature(const QStringList &dirs)
+{
+    QByteArrayList entries;
+    for (const QString &dir : dirs) {
+        QDirIterator files(dir, {QStringLiteral("*.ttf"), QStringLiteral("*.otf"),
+                                 QStringLiteral("*.ttc")},
+                           QDir::Files, QDirIterator::Subdirectories);
+        while (files.hasNext()) {
+            const QString path = files.next();
+            const QFileInfo info(path);
+            entries.append(path.toUtf8() + '|' + QByteArray::number(info.size()) + '|'
+                           + QByteArray::number(info.lastModified().toSecsSinceEpoch()));
+        }
+    }
+    // El orden del recorrido depende del sistema de archivos: se ordena antes
+    // de resumir para que la firma sea estable.
+    std::sort(entries.begin(), entries.end());
+    QCryptographicHash hash(QCryptographicHash::Sha1);
+    for (const QByteArray &entry : entries) {
+        hash.addData(entry);
+        hash.addData("\n");
+    }
+    return hash.result();
+}
+
+/// Firma de la lista de familias: si aparecen o desaparecen fuentes del
+/// sistema, los valores guardados dejan de valer.
+QByteArray familiesSignature(const QStringList &families)
+{
+    QCryptographicHash hash(QCryptographicHash::Sha1);
+    for (const QString &family : families) {
+        hash.addData(family.toUtf8());
+        hash.addData("\n");
+    }
+    return hash.result();
+}
+
+QString scanKey(const QString &family, const QString &style)
+{
+    return family + QChar(0x1f) + style;
+}
+
+/// Clave de un texto: los valores guardados dependen solo del texto y del
+/// cuerpo de medida, no del recorte.
+QByteArray textSignature(const QString &text)
+{
+    return QCryptographicHash::hash(text.toUtf8(), QCryptographicHash::Sha1);
+}
+
+void writeShape(QDataStream &out, const InkShape &shape)
+{
+    out << bool(shape.valid) << double(shape.aspect) << double(shape.density)
+        << qint32(shape.nativeHeight) << qint32(shape.coverage.width())
+        << qint32(shape.coverage.height());
+    if (!shape.coverage.isNull()) {
+        out.writeRawData(reinterpret_cast<const char *>(shape.coverage.constBits()),
+                         int(shape.coverage.sizeInBytes()));
+    }
+}
+
+bool readShape(QDataStream &in, InkShape *shape)
+{
+    bool valid = false;
+    double aspect = 0.0;
+    double density = 0.0;
+    qint32 nativeHeight = 0;
+    qint32 width = 0;
+    qint32 height = 0;
+    in >> valid >> aspect >> density >> nativeHeight >> width >> height;
+    if (in.status() != QDataStream::Ok || width < 0 || height < 0 || width > 4000
+        || height > 4000)
+        return false;
+    shape->valid = valid;
+    shape->aspect = aspect;
+    shape->density = density;
+    shape->nativeHeight = nativeHeight;
+    if (width > 0 && height > 0) {
+        QImage image(width, height, QImage::Format_Grayscale8);
+        const int bytes = int(image.sizeInBytes());
+        if (in.readRawData(reinterpret_cast<char *>(image.bits()), bytes) != bytes)
+            return false;
+        shape->coverage = image;
+        shape->soft = image;
+        soften(shape->soft);
+    }
+    return true;
+}
+
+/// Resultado ya calculado de un estilo para un texto y un cuerpo: la forma de
+/// su línea y las notas. Es lo único que el comparador necesita para volver a
+/// ordenar los mismos candidatos sin rasterizar nada.
+struct HitRecord {
+    bool ok = false;
+    double score = 0.0;
+    double lineScore = 0.0;
+    double glyphScore = -1.0;
+    double aspect = 0.0;
+    double weight = 0.0;
+    double slant = 0.0;
+    bool statsValid = false;
+    bool lettering = false;
+    InkShape line;
+};
+
+QByteArray encodeHit(const HitRecord &record)
+{
+    QByteArray data;
+    QDataStream out(&data, QIODevice::WriteOnly);
+    out.setVersion(QDataStream::Qt_6_0);
+    out << bool(record.ok) << double(record.score) << double(record.lineScore)
+        << double(record.glyphScore) << double(record.aspect) << double(record.weight)
+        << double(record.slant) << bool(record.statsValid) << bool(record.lettering);
+    writeShape(out, record.line);
+    return qCompress(data, 1);
+}
+
+bool decodeHit(const QByteArray &blob, HitRecord *record)
+{
+    const QByteArray data = qUncompress(blob);
+    if (data.isEmpty())
+        return false;
+    QDataStream in(data);
+    in.setVersion(QDataStream::Qt_6_0);
+    in >> record->ok >> record->score >> record->lineScore >> record->glyphScore
+       >> record->aspect >> record->weight >> record->slant >> record->statsValid
+       >> record->lettering;
+    if (in.status() != QDataStream::Ok)
+        return false;
+    return readShape(in, &record->line);
+}
+
+} // namespace
+
+FontMatcherPlugin::FontMatcherPlugin()
+{
+    // El constructor se ejecuta al cargar el plugin en el hilo de la interfaz.
+    // Registro privado al proceso: no instala ni cambia fuentes de Windows.
+    QDirIterator files(QStringLiteral(":/font-catalog"), {QStringLiteral("*.ttf")},
+                       QDir::Files);
+    while (files.hasNext()) {
+        const int id = QFontDatabase::addApplicationFont(files.next());
+        for (const QString &family : QFontDatabase::applicationFontFamilies(id))
+            m_catalogFamilies.insert(family);
+    }
+
+
+    // ET_FONT_DIR (carpetas separadas por ';') hace lo mismo que configurar la
+    // carpeta en Ajustes, pero solo para esta ejecución: sirve para medir sin
+    // tocar los ajustes guardados del usuario.
+    const QString envDirs = QString::fromLocal8Bit(qgetenv("ET_FONT_DIR"));
+    if (!envDirs.isEmpty()) {
+        QString error;
+        if (!setExtraFontDirectories(envDirs.split(QLatin1Char(';'), Qt::SkipEmptyParts), &error)
+            && qEnvironmentVariableIsSet("ET_FONT_STATS"))
+            fprintf(stdout, "BIBLIOTECA: %s\n", qPrintable(error));
+    }
+}
+
+QString FontMatcherPlugin::scanCachePath() const
+{
+    QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (dir.isEmpty())
+        dir = QDir::tempPath() + QStringLiteral("/editortrad");
+    QDir().mkpath(dir);
+    return dir + QStringLiteral("/font-scan-v1.dat");
+}
+
+void FontMatcherPlugin::loadScanCache()
+{
+    if (m_scanLoadTried)
+        return;
+    m_scanLoadTried = true;
+    QFile file(scanCachePath());
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    QDataStream in(&file);
+    in.setVersion(QDataStream::Qt_6_0);
+    quint32 magic = 0;
+    quint32 version = 0;
+    in >> magic >> version;
+    if (magic != 0x45544653u || version != 3)
+        return;
+    QByteArray folder;
+    QByteArray families;
+    in >> folder >> families;
+    quint32 texts = 0;
+    in >> texts;
+    if (texts > 64)
+        return;
+    for (quint32 t = 0; t < texts; ++t) {
+        QString key;
+        quint32 count = 0;
+        in >> key >> count;
+        if (count > 100000)
+            break;
+        QHash<QString, ScanRecord> &records = m_scanByText[key];
+        for (quint32 i = 0; i < count; ++i) {
+            QString styleKey;
+            double aspect = 0.0;
+            double nodes = 0.0;
+            in >> styleKey >> aspect >> nodes;
+            records.insert(styleKey, {aspect, nodes});
+        }
+    }
+    if (in.status() != QDataStream::Ok) {
+        m_scanByText.clear();
+        return;
+    }
+    m_scanFolderSignature = folder;
+    m_scanFamiliesHash = families;
+}
+
+void FontMatcherPlugin::saveScanCache() const
+{
+    QFile file(scanCachePath());
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return;
+    QDataStream out(&file);
+    out.setVersion(QDataStream::Qt_6_0);
+    out << quint32(0x45544653u) << quint32(3);
+    out << m_scanFolderSignature << m_scanFamiliesHash;
+    out << quint32(m_scanByText.size());
+    for (auto text = m_scanByText.constBegin(); text != m_scanByText.constEnd(); ++text) {
+        const QHash<QString, ScanRecord> &records = text.value();
+        out << text.key() << quint32(records.size());
+        for (auto record = records.constBegin(); record != records.constEnd(); ++record)
+            out << record.key() << record->aspect << record->nodesPerChar;
+    }
+}
+
+void FontMatcherPlugin::loadShapeCache()
+{
+    if (m_shapesLoadTried)
+        return;
+    m_shapesLoadTried = true;
+    const QString path = scanCachePath() + QStringLiteral(".shapes");
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    QDataStream in(&file);
+    in.setVersion(QDataStream::Qt_6_0);
+    quint32 magic = 0;
+    quint32 version = 0;
+    in >> magic >> version;
+    if (magic != 0x45544654u || version != 23)
+        return;
+    QByteArray folder;
+    QByteArray families;
+    in >> folder >> families;
+    if (folder != m_scanFolderSignature || families != m_scanFamiliesHash)
+        return; // Carpeta o fuentes cambiadas: el índice entero no vale.
+    quint32 keys = 0;
+    in >> keys;
+    if (keys > 64)
+        return;
+    for (quint32 k = 0; k < keys; ++k) {
+        QString key;
+        quint32 count = 0;
+        in >> key >> count;
+        if (count > 10000)
+            return;
+        m_shapeOrder.append(key);
+        QHash<QString, QByteArray> &shapes = m_shapesByKey[key];
+        for (quint32 i = 0; i < count; ++i) {
+            QString styleKey;
+            QByteArray blob;
+            in >> styleKey >> blob;
+            shapes.insert(styleKey, blob);
+        }
+    }
+    if (in.status() != QDataStream::Ok)
+        m_shapesByKey.clear();
+}
+
+void FontMatcherPlugin::saveShapeCache() const
+{
+    const QString path = scanCachePath() + QStringLiteral(".shapes");
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return;
+    QDataStream out(&file);
+    out.setVersion(QDataStream::Qt_6_0);
+    out << quint32(0x45544654u) << quint32(23);
+    out << m_scanFolderSignature << m_scanFamiliesHash;
+    out << quint32(m_shapesByKey.size());
+    for (auto key = m_shapesByKey.constBegin(); key != m_shapesByKey.constEnd(); ++key) {
+        const QHash<QString, QByteArray> &shapes = key.value();
+        out << key.key() << quint32(shapes.size());
+        for (auto shape = shapes.constBegin(); shape != shapes.constEnd(); ++shape)
+            out << shape.key() << shape.value();
+    }
+}
+
+void FontMatcherPlugin::clearExtraFonts()
+{
+    for (int id : m_extraFontIds)
+        QFontDatabase::removeApplicationFont(id);
+    m_extraFontIds.clear();
+    m_extraFamilyNames.clear();
+    m_extraFiles = 0;
+    m_extraFamilies = 0;
+}
+
+bool FontMatcherPlugin::setExtraFontDirectories(const QStringList &directories, QString *error)
+{
+    QElapsedTimer timer;
+    timer.start();
+    clearExtraFonts();
+    m_extraDirs.clear();
+
+    LoadedFonts loaded;
+    QStringList problems;
+    for (const QString &raw : directories) {
+        const QString dir = QDir::cleanPath(raw.trimmed());
+        if (dir.isEmpty())
+            continue;
+        if (!QFileInfo(dir).isDir()) {
+            problems << tr("No existe la carpeta %1.").arg(QDir::toNativeSeparators(dir));
+            continue;
+        }
+        const int before = loaded.files;
+        loadFontDirectory(dir, &loaded);
+        if (loaded.files == before) {
+            problems << tr("%1 no tiene archivos .ttf, .otf ni .ttc.").arg(QDir::toNativeSeparators(dir));
+            continue;
+        }
+        m_extraDirs << dir;
+    }
+
+    m_extraFontIds = loaded.ids;
+    m_extraFiles = loaded.files;
+    m_extraFamilies = loaded.families;
+    // Nombres de familia que llegaron con las carpetas extra: sin esto,
+    // una fuente del sistema (Arial) parecería «en línea» solo por estar
+    // activa la carpeta online-fonts.
+    m_extraFamilyNames.clear();
+    {
+        const QFontDatabase db;
+        const QStringList all = db.families();
+        for (const QString &fam : all) {
+            if (loaded.familiesSet.contains(fam))
+                m_extraFamilyNames.insert(fam);
+        }
+        if (m_extraFamilyNames.isEmpty()) {
+            // Respaldo: familias de la carga con ids válidos.
+            for (const QString &fam : loaded.familiesNames)
+                m_extraFamilyNames.insert(fam);
+        }
+    }
+    if (qEnvironmentVariableIsSet("ET_FONT_STATS"))
+        fprintf(stdout, "BIBLIOTECA: %d archivos, %d familias, %d carpetas, registro=%lld ms\n",
+                m_extraFiles, m_extraFamilies, static_cast<int>(m_extraDirs.size()),
+                static_cast<long long>(timer.elapsed()));
+
+    if (!problems.isEmpty()) {
+        if (error)
+            *error = problems.join(QLatin1Char('\n'));
+        return false;
+    }
+    return true;
+}
+
+FontMatchResponse FontMatcherPlugin::match(const FontMatchRequest &request)
+{
+    QElapsedTimer whole;
+    whole.start();
+    FontMatchResponse response;
+
+    const QString text = request.text.trimmed();
+    if (text.isEmpty()) {
+        response.error = tr("Transcribe el texto del bloque para poder compararlo con las fuentes.");
+        return response;
+    }
+
+    const int letterCount = std::count_if(
+        text.cbegin(), text.cend(), [](QChar character) { return !character.isSpace(); });
+    const bool cjk = usesCjkScript(text);
+    // Una columna vertical se gira igual que las candidatas para compararla
+    // como un renglón horizontal.
+    const QImage targetCrop = request.vertical ? rotateForVertical(request.crop) : request.crop;
+    const QImage targetCoverage = coverageFromImage(targetCrop, letterCount);
+    TextShapes target = analyzeCoverage(targetCoverage, kGlyphHeight, true, 170, cjk);
+    if (qEnvironmentVariableIsSet("ET_FONT_DEBUG") && target.line.valid)
+        fprintf(stdout, "OBJETIVO aspecto=%.3f densidad=%.3f alto=%d trazos=%d\n",
+                target.line.aspect, target.line.density, target.line.nativeHeight,
+                static_cast<int>(target.runs.size()));
+    if (!target.line.valid) {
+        response.error = tr("El recorte no tiene trazos suficientes para comparar.");
+        return response;
+    }
+    // Rotulación muy apretada: a 20 px las letras se tocan (o el signo de
+    // exclamación se pega a la última letra) y la línea queda en menos trazos
+    // que caracteres. Con un umbral de tinta más exigente se separan; solo se
+    // cambia si de verdad aparecen más trazos.
+    const int targetLetters = std::count_if(
+        text.cbegin(), text.cend(), [](QChar character) { return character.isLetter(); });
+    if (targetLetters >= 6 && target.runs.size() < 3) {
+        const TextShapes tighter = analyzeCoverage(targetCoverage, kGlyphHeight, true, 225, cjk);
+        if (tighter.line.valid && tighter.runs.size() > target.runs.size())
+            target = tighter;
+    }
+
+    auto report = [&request](int step, int total) {
+        return !request.control || request.control->reportProgress(tr("Comparando fuentes"), step, total);
+    };
+    auto cancelledResponse = [&response] {
+        response.cancelled = true;
+        response.ok = false;
+        response.candidates.clear();
+        return response;
+    };
+    if (request.control && request.control->isCancelled())
+        return cancelledResponse();
+
+    QFontDatabase database;
+    QElapsedTimer phase;
+    phase.start();
+    const QStringList families = database.families();
+    if (qEnvironmentVariableIsSet("ET_FONT_DEBUG")) {
+        for (const QString &family : families) {
+            if (family.contains(QStringLiteral("Blambot"), Qt::CaseInsensitive)
+                || family.contains(QStringLiteral("Digital"), Qt::CaseInsensitive)
+                || family.contains(QStringLiteral("Wild Words"), Qt::CaseInsensitive)
+                || family.contains(QStringLiteral("Bungee"), Qt::CaseInsensitive)
+                || family.contains(QStringLiteral("Baloo"), Qt::CaseInsensitive)
+                || family.contains(QStringLiteral("Fredoka"), Qt::CaseInsensitive))
+                fprintf(stdout, "FAMILIA %s\n", qPrintable(family));
+        }
+    }
+
+    // Con carpeta propia se reutilizan las medidas ya hechas para este texto
+    // (proporción y nodos por estilo): son las mismas en cada sugerencia y en
+    // cada arranque. El índice se tira entero si cambia la carpeta o la lista
+    // de familias.
+    const bool useCache = !m_extraDirs.isEmpty()
+        && !qEnvironmentVariableIsSet("ET_FONT_NO_CACHE");
+    QString textKey;
+    QHash<QString, ScanRecord> cachedRecords;
+    if (useCache) {
+        loadScanCache();
+        const QByteArray folderNow = folderSignature(m_extraDirs);
+        const QByteArray familiesNow = familiesSignature(families);
+        if (folderNow != m_scanFolderSignature || familiesNow != m_scanFamiliesHash) {
+            m_scanByText.clear();
+            m_scanFolderSignature = folderNow;
+            m_scanFamiliesHash = familiesNow;
+            m_scanDirty = true;
+        }
+        const QString cacheText = request.vertical ? text + QStringLiteral("|vertical") : text;
+        textKey = QString::fromLatin1(textSignature(cacheText).toHex());
+        cachedRecords = m_scanByText.value(textKey);
+    }
+    if (qEnvironmentVariableIsSet("ET_FONT_STATS"))
+        fprintf(stdout, "TIEMPO familias: %lld ms, %d\n",
+                static_cast<long long>(phase.elapsed()), static_cast<int>(families.size()));
+
+    // Prefiltro sin rasterizar: descarta estilos cuya proporción de texto no
+    // puede corresponder al recorte. Medir el ancho real de la misma cadena
+    // es casi gratis y evita comparar cientos de fuentes imposibles.
+    struct Entry {
+        QString family;
+        QString style;
+        double ratioError = 0.0;
+        /// Proporción propia de la fuente, para guardarla en el índice.
+        double measuredAspect = 0.0;
+        /// Nodos de contorno por carácter: señal de clase, no de parecido.
+        double nodesPerChar = 0.0;
+        /// La proporción entra en la ventana admisible y pasa al comparador.
+        bool inWindow = false;
+        /// Los valores vienen del índice: no se creó ninguna fuente para él.
+        bool cached = false;
+    };
+    // Caracteres únicos: la cobertura se consulta una vez por estilo y letra
+    // distinta, no una vez por letra escrita.
+    QString uniqueChars;
+    for (const QChar ch : text) {
+        if (!ch.isSpace() && !uniqueChars.contains(ch))
+            uniqueChars.append(ch);
+    }
+    QVector<uint> uniqueCodePoints;
+    for (uint codePoint : text.toUcs4()) {
+        if (QChar::isSpace(static_cast<char32_t>(codePoint)))
+            continue;
+        if (!uniqueCodePoints.contains(codePoint))
+            uniqueCodePoints.append(codePoint);
+    }
+
+    // Una familia no depende de otra: el barrido va por familias en paralelo y
+    // cada una guarda su lista. Al unirlas en el mismo orden, el resultado es
+    // idéntico al de un solo hilo.
+    std::vector<std::vector<Entry>> perFamily(families.size());
+    parallelFor(families.size(), [&](size_t begin, size_t end) {
+        for (size_t raw = begin; raw < end; ++raw) {
+            const QString &family = families.at(static_cast<int>(raw));
+            if (family.isEmpty() || isIconFamily(family) || isGenericFamily(family))
+                continue;
+            std::vector<Entry> &out = perFamily[raw];
+            int accepted = 0;
+            for (const QString &style : database.styles(family)) {
+                if (accepted >= 4)
+                    break;
+                if (useCache) {
+                    const auto hit = cachedRecords.constFind(scanKey(family, style));
+                    if (hit != cachedRecords.constEnd()) {
+                        // Ya medido para este texto: ni fuente ni trazado. La
+                        // proporción guardada es la de la fuente; la ventana se
+                        // calcula ahora contra ESTE recorte, no contra el que
+                        // se usó la primera vez.
+                        double error = 1e9;
+                        bool inWindow = false;
+                        if (hit->aspect >= 0.2 && target.line.aspect > 0.0) {
+                            error = std::abs(std::log(hit->aspect / target.line.aspect));
+                            inWindow = error <= std::log(kAspectWindow);
+                        }
+                        const bool probed = probedFamily(family);
+                        if (probed)
+                            fprintf(stdout, "PRE %-22s %-14s aspecto=%.2f objetivo=%.2f error=%.3f (índice)%s\n",
+                                    qPrintable(family), qPrintable(style), hit->aspect,
+                                    target.line.aspect, error, inWindow ? "" : " (fuera)");
+                        Entry entry;
+                        entry.family = family;
+                        entry.style = style;
+                        entry.ratioError = error;
+                        entry.measuredAspect = hit->aspect;
+                        entry.nodesPerChar = hit->nodesPerChar;
+                        entry.inWindow = inWindow;
+                        entry.cached = true;
+                        out.push_back(entry);
+                        if (inWindow)
+                            ++accepted;
+                        continue;
+                    }
+                }
+                if (!database.isSmoothlyScalable(family, style))
+                    continue;
+                // A 12 pt el redondeo de las métricas desvía la proporción y
+                // puede descartar el estilo correcto: se mide a gran tamaño.
+                QFont font = database.font(family, style, 12);
+                font.setPixelSize(64);
+                const bool probed = probedFamily(family);
+                if (!fontHasGlyphs(font, uniqueCodePoints, uniqueChars)) {
+                    if (probed)
+                        fprintf(stdout, "PRE %-22s %-14s descartada: falta algún glifo\n",
+                                qPrintable(family), qPrintable(style));
+                    continue; // No comparar sustituciones de glifos de otra fuente.
+                }
+                const QFontMetricsF metrics(font);
+                const QRectF ink = metrics.tightBoundingRect(text);
+                double aspect = 0.0;
+                double error = 0.0;
+                bool inWindow = false;
+                if (ink.height() >= 1.0) {
+                    aspect = ink.width() / ink.height();
+                    if (aspect >= 0.2) {
+                        error = std::abs(std::log(aspect / target.line.aspect));
+                        inWindow = error <= std::log(kAspectWindow);
+                    }
+                }
+                if (probed) {
+                    QFont resolved = database.font(family, style, 12);
+                    fprintf(stdout, "PRE %-22s %-14s aspecto=%.2f objetivo=%.2f error=%.3f resuelto=%s/%s%s\n",
+                            qPrintable(family), qPrintable(style), aspect, target.line.aspect, error,
+                            qPrintable(resolved.family()), qPrintable(resolved.styleName()),
+                            inWindow ? "" : " (fuera)");
+                }
+                Entry entry;
+                entry.family = family;
+                entry.style = style;
+                entry.ratioError = error;
+                entry.measuredAspect = aspect;
+                entry.inWindow = inWindow;
+                out.push_back(entry);
+                if (inWindow)
+                    ++accepted;
+            }
+        }
+    });
+    std::vector<Entry> entries;
+    entries.reserve(families.size() * 4);
+    for (const std::vector<Entry> &list : perFamily)
+        entries.insert(entries.end(), list.begin(), list.end());
+
+    if (qEnvironmentVariableIsSet("ET_FONT_STATS"))
+        fprintf(stdout, "TIEMPO barrido: %lld ms, %d estilos\n",
+                static_cast<long long>(phase.restart()), static_cast<int>(entries.size()));
+
+    // Escala del texto: nodos de contorno por carácter de todo lo examinado.
+    // Trazar cada estilo es la parte más cara del prefiltro, así que se hace en
+    // paralelo; la mediana necesita la población completa para no mover el
+    // umbral de clase y, con él, la lista de candidatas. En CJK el filtro de
+    // clase no se usa y trazar cada ideograma sería caro: se omite.
+    if (!cjk) {
+        parallelFor(entries.size(), [&](size_t begin, size_t end) {
+            for (size_t index = begin; index < end; ++index) {
+                if (entries[index].cached)
+                    continue; // Ya trae sus nodos del índice.
+                const int nodes = outlineStats(entries[index].family, entries[index].style, text).nodes;
+                entries[index].nodesPerChar = static_cast<double>(nodes)
+                    / std::max(1, static_cast<int>(text.size()));
+            }
+        });
+    }
+    if (useCache) {
+        QHash<QString, ScanRecord> &records = m_scanByText[textKey];
+        for (const Entry &entry : entries) {
+            if (entry.cached)
+                continue;
+            records.insert(scanKey(entry.family, entry.style),
+                           {entry.measuredAspect, entry.nodesPerChar});
+            m_scanDirty = true;
+        }
+        if (m_scanDirty)
+            saveScanCache();
+    }
+    // La referencia de clase son las fuentes del sistema, no el catálogo. El
+    // catálogo incluido y la biblioteca del usuario son de rotulación por
+    // origen: al entrar en la mediana subían el umbral y dejaban fuera a
+    // Comic Sans MS o Comic Neue, justo las que el filtro debe conservar.
+    double classThreshold = 0.0;
+    if (!cjk) {
+        QVector<double> scaleNodes;
+        scaleNodes.reserve(static_cast<int>(entries.size()));
+        for (const Entry &entry : entries) {
+            if (m_catalogFamilies.contains(entry.family) || m_extraFamilyNames.contains(entry.family))
+                continue;
+            scaleNodes.append(entry.nodesPerChar);
+        }
+        if (scaleNodes.size() < 20)
+            scaleNodes.clear();
+        if (scaleNodes.isEmpty()) {
+            for (const Entry &entry : entries)
+                scaleNodes.append(entry.nodesPerChar);
+        }
+        if (scaleNodes.size() >= 20)
+            classThreshold = median(scaleNodes) * kLetteringNodesRatio;
+    }
+
+    if (qEnvironmentVariableIsSet("ET_FONT_STATS"))
+        fprintf(stdout, "TIEMPO prefiltro: %lld ms, %d familias, %d estilos\n",
+                static_cast<long long>(phase.restart()), static_cast<int>(families.size()),
+                static_cast<int>(entries.size()));
+
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                 [](const Entry &entry) { return !entry.inWindow; }),
+                  entries.end());
+    std::sort(entries.begin(), entries.end(),
+              [](const Entry &a, const Entry &b) { return a.ratioError < b.ratioError; });
+    const int renderInkHeight = std::clamp(target.line.nativeHeight, 10, 96);
+    if (entries.size() > static_cast<size_t>(kCandidateBudget))
+        entries.resize(kCandidateBudget);
+
+    if (qEnvironmentVariableIsSet("ET_FONT_STATS"))
+        fprintf(stdout, "TARGET peso=%.3f incl=%.3f aspecto=%.2f trazos=%d umbral=%.1f\n",
+                target.stats.weight, target.stats.slant, target.line.aspect,
+                static_cast<int>(target.runs.size()), classThreshold);
+    if (qEnvironmentVariableIsSet("ET_FONT_STATS"))
+        fprintf(stdout, "TIEMPO nodos: %lld ms, %d estilos\n",
+                static_cast<long long>(phase.restart()), static_cast<int>(entries.size()));
+
+    struct Hit {
+        QString family;
+        QString style;
+        InkShape line;
+        double score = 0.0;
+        double lineScore = 0.0;
+        double glyphScore = -1.0;
+        TextStats stats;
+        bool lettering = false;
+    };
+    std::vector<Hit> hits;
+    hits.reserve(entries.size());
+
+    if (qEnvironmentVariableIsSet("ET_FONT_DEBUG"))
+        fprintf(stdout, "DBG trazos=%d\n", target.runs.size());
+
+    const QString dumpDir = QString::fromLocal8Bit(qgetenv("ET_FONT_DUMP"));
+    if (!dumpDir.isEmpty()) {
+        targetCoverage.save(dumpDir + QStringLiteral("/target-coverage.png"));
+        target.line.coverage.save(dumpDir + QStringLiteral("/target-line.png"));
+    }
+
+    // Formas ya calculadas para este texto y este cuerpo: si están, el bucle no
+    // rasteriza nada y solo compara contra el recorte.
+    // La nota de cada estilo depende del recorte, no solo del texto: el índice
+    // guarda la forma y la nota contra este mismo recorte. Sin la huella, dos
+    // imágenes con la misma frase reutilizarían la nota de la otra.
+    const QByteArray targetHash = QCryptographicHash::hash(
+        QByteArray(reinterpret_cast<const char *>(target.line.coverage.constBits()),
+                   int(target.line.coverage.sizeInBytes())),
+        QCryptographicHash::Sha1);
+    const QString shapesKey = textKey + QLatin1Char('|') + QString::number(renderInkHeight)
+                              + QLatin1Char('|') + QString::fromLatin1(targetHash.toHex());
+    QHash<QString, QByteArray> cachedHits;
+    if (useCache) {
+        loadShapeCache();
+        if (!m_shapesByKey.contains(shapesKey)) {
+            // Índice acotado: al entrar un texto nuevo sale el más antiguo.
+            m_shapeOrder.append(shapesKey);
+            while (m_shapeOrder.size() > 24) {
+                m_shapesByKey.remove(m_shapeOrder.takeFirst());
+            }
+        }
+        cachedHits = m_shapesByKey.value(shapesKey);
+    }
+    std::vector<QByteArray> freshHits(entries.size());
+
+    // `slots` es palabra reservada de Qt: el vector se llama `measured`.
+    struct Measured {
+        bool ok = false;
+        Hit hit;
+    };
+    std::vector<Measured> measured(entries.size());
+    std::atomic<bool> workerCancelled{false};
+    const int total = static_cast<int>(entries.size());
+    // En paralelo: cada estilo se rasteriza y se compara sin tocar a los demás.
+    // Cada hilo escribe su propio hueco y los resultados se unen en el mismo
+    // orden, así que el ranking no cambia respecto a un solo hilo.
+    parallelFor(entries.size(), [&](size_t begin, size_t end) {
+        for (size_t raw = begin; raw < end; ++raw) {
+            if (workerCancelled.load(std::memory_order_relaxed))
+                return;
+            const int index = static_cast<int>(raw);
+            if (index % 16 == 0 && !report(index, total)) {
+                workerCancelled.store(true, std::memory_order_relaxed);
+                return;
+            }
+            const Entry &entry = entries.at(index);
+            if (probedFamily(entry.family))
+                fprintf(stdout, "LOOP %-22s %-14s err=%.3f\n", qPrintable(entry.family),
+                        qPrintable(entry.style), entry.ratioError);
+
+            // Si este estilo ya se midió para el mismo texto y cuerpo, se
+            // reutiliza su forma y sus notas: ni fuente ni píxeles.
+            const QString styleKey = scanKey(entry.family, entry.style);
+            HitRecord record;
+            const QByteArray known = cachedHits.value(styleKey);
+            if (known.isEmpty() || !decodeHit(known, &record)) {
+                // Rasterizar a la altura real del recorte: comparar una muestra
+                // nítida grande contra una copia ampliada de 21 px mide el
+                // desenfoque, no la tipografía.
+                const QImage rendered = renderCandidate(entry.family, entry.style, text,
+                                                        renderInkHeight, request.vertical);
+                if (rendered.isNull())
+                    continue;
+                const QImage candidateCoverage = coverageFromImage(rendered, letterCount);
+                const TextShapes candidate = analyzeCoverage(candidateCoverage, kGlyphHeight,
+                                                            false, 170, cjk);
+                if (!dumpDir.isEmpty() && probedFamily(entry.family)) {
+                    candidateCoverage.save(dumpDir + QStringLiteral("/cand-%1-%2-coverage.png")
+                        .arg(entry.family, entry.style));
+                    candidate.line.coverage.save(dumpDir + QStringLiteral("/cand-%1-%2-line.png")
+                        .arg(entry.family, entry.style));
+                }
+                if (!candidate.line.valid) {
+                    if (probedFamily(entry.family))
+                        fprintf(stdout, "POST %-22s %-14s sin linea\n",
+                                qPrintable(entry.family), qPrintable(entry.style));
+                    continue;
+                }
+
+                const double lineScore = compareShapes(target.line, candidate.line);
+                const double glyphScore = alignRuns(target.runs, candidate.runs);
+                // La letra manda: la forma de cada trazo, ya alineada en orden,
+                // es lo que distingue una tipografía de otra. La línea solo
+                // desempata, y se descarta si la proporción global difiere.
+                // La línea nunca se descarta: si la proporción global no coincide,
+                // eso es precisamente prueba de que la familia no es la misma. Al
+                // ignorarla, una forma de trazos parecida puntuaba como fiable
+                // aunque la línea entera fuera distinta.
+                double lineWeight = 0.15;
+                // Con rótulos cortos (onomatopeyas, títulos de dos o tres
+                // letras) hay muy pocos glifos y a veces se tocan: la forma de
+                // la línea completa lleva más información que la media de dos
+                // o tres trazos.
+                if (lineWeight > 0.0 && targetLetters < 12)
+                    lineWeight = target.line.nativeHeight < 28 ? 0.60 : 0.45;
+                // En CJK la forma de cada glifo manda: el espaciado entre
+                // ideogramas cambia con el cuerpo y con el recorte, así que la
+                // línea completa solo desempata. Si el alineamiento por glifos
+                // es flojo (trazos partidos, texto pequeño) pero la línea
+                // completa coincide con claridad, la línea pesa más.
+                if (cjk) {
+                    lineWeight = targetLetters < 12 ? 0.25 : 0.15;
+                    if (glyphScore >= 0.80)
+                        lineWeight = targetLetters < 12 ? 0.15 : 0.10;
+                    else if (lineScore >= 0.85)
+                        lineWeight = targetLetters < 12 ? 0.70 : 0.50;
+                }
+                const double score = glyphScore >= 0.0
+                    ? (1.0 - lineWeight) * glyphScore + lineWeight * lineScore
+                    : lineScore;
+
+                record.ok = true;
+                record.score = score;
+                record.lineScore = lineScore;
+                record.glyphScore = glyphScore;
+                record.aspect = candidate.line.aspect;
+                record.weight = candidate.stats.weight;
+                record.slant = candidate.stats.slant;
+                record.statsValid = candidate.stats.valid;
+                record.lettering = entry.nodesPerChar >= classThreshold;
+                record.line = candidate.line;
+                freshHits[raw] = encodeHit(record);
+            }
+
+            if (probedFamily(entry.family))
+                fprintf(stdout, "PROBE %-22s %-14s line=%.3f glyphs=%.3f score=%.3f\n",
+                        qPrintable(entry.family), qPrintable(entry.style), record.lineScore,
+                        record.glyphScore, record.score);
+            if (qEnvironmentVariableIsSet("ET_FONT_STATS"))
+                fprintf(stdout, "STATS %-28s %-18s peso=%.3f incl=%.3f nodos=%.1f umbral=%.1f rotulacion=%d\n",
+                        qPrintable(entry.family), qPrintable(entry.style), record.weight,
+                        record.slant, entry.nodesPerChar, classThreshold,
+                        record.lettering ? 1 : 0);
+
+            TextStats stats;
+            stats.slant = record.slant;
+            stats.weight = record.weight;
+            stats.valid = record.statsValid;
+            measured[index].hit = {entry.family, entry.style, record.line, record.score,
+                                   record.lineScore, record.glyphScore, stats, record.lettering};
+            measured[index].ok = true;
+            }
+    });
+    if (workerCancelled.load())
+        return cancelledResponse();
+    if (useCache) {
+        QHash<QString, QByteArray> &records = m_shapesByKey[shapesKey];
+        for (size_t index = 0; index < freshHits.size(); ++index) {
+            if (freshHits[index].isEmpty())
+                continue;
+            records.insert(scanKey(entries[index].family, entries[index].style),
+                           freshHits[index]);
+            m_shapesDirty = true;
+        }
+        if (m_shapesDirty)
+            saveShapeCache();
+    }
+    for (const Measured &result : measured) {
+        if (result.ok)
+            hits.push_back(result.hit);
+    }
+
+    if (qEnvironmentVariableIsSet("ET_FONT_STATS"))
+        fprintf(stdout, "TIEMPO rasterizado: %lld ms, %d estilos\n",
+                static_cast<long long>(phase.elapsed()), static_cast<int>(entries.size()));
+
+    if (qEnvironmentVariableIsSet("ET_FONT_STATS"))
+        fprintf(stdout, "TIEMPO comparador: %lld ms\n", static_cast<long long>(whole.elapsed()));
+
+    std::sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) { return a.score > b.score; });
+
+    if (qEnvironmentVariableIsSet("ET_FONT_DEBUG")) {
+        const size_t dump = std::min<size_t>(hits.size(), 60);
+        for (size_t i = 0; i < dump; ++i)
+            fprintf(stdout, "DBG %02zu %-28s %-18s %.4f (linea %.4f, glifos %.4f)\n", i + 1,
+                    qPrintable(hits[i].family), qPrintable(hits[i].style), hits[i].score,
+                    hits[i].lineScore, hits[i].glyphScore);
+        fflush(stdout);
+    }
+
+    // Cuando la mejor puntuación no alcanza el umbral se devuelven igualmente
+    // las más cercanas marcadas como no fiables: así se distingue «no se
+    // parece a ninguna» de «el comparador no respondió».
+    if (hits.empty()) {
+        response.ok = true;
+        return response;
+    }
+
+    // Primero la clase. Se proponen solo muestras que se comportan como
+    // rotulación (base irregular o grosor desigual) y, dentro de ellas, las que
+    // coinciden con el recorte en inclinación, ancho y grosor. El orden final
+    // lo sigue decidiendo el comparador de forma: aquí no se toca su métrica.
+    //
+    // Los niveles se relajan en este orden y solo cuando quedan menos de
+    // kMinimumClassSet candidatas: soltar el grosor (una mano puede no tener el
+    // corte exacto instalado, como Unmasked BB sin negrita), luego la clase, y
+    // por último devolver la lista completa. Nunca se devuelve vacío.
+    const auto slantFits = [&](const Hit &hit) {
+        return hit.stats.valid && target.stats.valid
+            && std::abs(hit.stats.slant - target.stats.slant) <= kSlantTolerance;
+    };
+    const auto weightFits = [&](const Hit &hit) {
+        if (!hit.stats.valid || !target.stats.valid || target.stats.weight <= 0.0)
+            return true;
+        const double ratio = hit.stats.weight / target.stats.weight;
+        return ratio >= kWeightRatioLow && ratio <= kWeightRatioHigh;
+    };
+    const auto widthFits = [&](const Hit &hit) {
+        if (!hit.line.valid || !target.line.valid)
+            return false;
+        const double ratio = std::max(hit.line.aspect, target.line.aspect)
+                           / std::min(hit.line.aspect, target.line.aspect);
+        return ratio <= kWidthTolerance;
+    };
+    const auto passesTier = [&](const Hit &hit, int tier) {
+        if (cjk)
+            return true; // En CJK manda la forma; no hay clase latina que filtrar.
+        if (tier < 3 && !hit.lettering)
+            return false;
+        if (tier >= 2)
+            return true; // Solo la clase.
+        return slantFits(hit) && widthFits(hit) && (tier >= 1 || weightFits(hit));
+    };
+
+    // El corte relativo se calcula dentro de cada nivel: si se tomara de la
+    // mejor grotesca, su puntuación dejaría fuera a toda la clase de rotulación
+    // y el filtro se anularía justo en los bloques donde hace falta.
+    // Si la comparación ya encontró una coincidencia clara, no hay deriva que
+    // corregir: el filtro de clase solo actúa cuando el orden por forma está
+    // llenándose de fuentes que no son de rotulación (es decir, casi siempre en
+    // un cómic real, donde nada llega al umbral). En recortes muy pequeños
+    // (menos de 28 px de alto real) una grotesca de sistema puede adelantarse
+    // por unas centésimas a la manuscrita correcta; ahí se sigue prefiriendo
+    // la clase de rotulación salvo que la coincidencia sea inequívoca.
+    const bool confident = cjk
+        || (hits.front().score >= kReliableScore
+            && (hits.front().lettering || target.line.nativeHeight >= 28
+                || hits.front().score >= 0.86));
+
+    QVector<const Hit *> pool;
+    int chosenTier = 3;
+    for (int tier = confident ? 3 : 0; tier <= 3; ++tier) {
+        QVector<const Hit *> strict;
+        double best = 0.0;
+        for (const Hit &hit : hits) {
+            if (passesTier(hit, tier) && hit.score > best)
+                best = hit.score;
+        }
+        const double cutoff = std::max(kMinimumScore, best * kRelativeMargin);
+        for (const Hit &hit : hits) {
+            if (hit.score < cutoff)
+                break;
+            if (passesTier(hit, tier))
+                strict.append(&hit);
+        }
+        if (qEnvironmentVariableIsSet("ET_FONT_STATS"))
+            fprintf(stdout, "NIVEL %d mejor=%.3f corte=%.3f clase=%d\n", tier, best, cutoff,
+                    static_cast<int>(strict.size()));
+
+        // Los atributos se comprueban primero, pero si dejan la clase casi
+        // vacía se relajan antes que encoger el conjunto: a 20 px la
+        // inclinación y el grosor estimados no son precisos.
+        if (tier < 2 && strict.size() < kMinimumClassSet)
+            continue;
+        if (tier == 2 && strict.isEmpty())
+            continue; // Clase vacía: se usa el ranking completo, sin fingir una clase.
+
+        pool = strict;
+        chosenTier = tier;
+        if (qEnvironmentVariableIsSet("ET_FONT_STATS"))
+            fprintf(stdout, "CORTE %.3f\n", cutoff);
+        break;
+    }
+    // La clase va delante y el resto del ranking detrás, hasta que la lista
+    // tenga sus cinco candidatas. Así el filtro prioriza en vez de recortar y
+    // el top 5 siempre existe, aunque la clase tenga solo tres o cuatro. No se
+    // completa con grotescas: en un cómic una fuente de sistema genérica no es
+    // una respuesta útil y tapa a las de rotulación.
+    if (pool.size() < kMinimumCandidates) {
+        for (const Hit &hit : hits) {
+            if (pool.size() >= kMinimumCandidates)
+                break;
+            if (std::find(pool.begin(), pool.end(), &hit) == pool.end())
+                pool.append(&hit);
+        }
+    }
+    // Las fuentes propias (biblioteca del usuario y catálogo incluido) no
+    // necesitan el filtro de clase: son de rotulación por origen y la fuente
+    // real puede quedar fuera del conjunto estimado. Las de sistema sí lo
+    // necesitan, para no proponer Arial o Tahoma en un cómic. Solo se suman
+    // las que tienen un parecido razonable: así las de estilo onomatopeya del
+    // catálogo entran en la lista en vez de quedar sepultadas tras veinte
+    // fuentes de sistema.
+    const double ownCutoff = std::max(0.22, hits.front().score * 0.55);
+    for (const Hit &hit : hits) {
+        if (hit.score < ownCutoff)
+            break;
+        if (!m_catalogFamilies.contains(hit.family) && !m_extraFamilyNames.contains(hit.family))
+            continue;
+        if (std::find(pool.begin(), pool.end(), &hit) == pool.end())
+            pool.append(&hit);
+    }
+    // Por debajo del umbral el filtro de clase evita proponer Arial o Tahoma.
+    // Por encima, el parecido ya es evidencia: una fuente de sistema que dibuja
+    // el texto a >=60% pasa por delante de la clase. Así una página de novela
+    // en Lucida no se queda en una manuscrita que se parece menos.
+    // Una grotesca de sistema solo entra por parecido claro si la clase no
+    // tiene ya una candidata por encima de ese mismo umbral. Si la clase la
+    // tiene (un bocadillo de cómic real), la grotesca es un falso positivo de
+    // la media de glifos y no debe proponerse.
+    double classBest = 0.0;
+    for (const Hit *hit : pool)
+        classBest = std::max(classBest, hit->score);
+    QVector<const Hit *> clearMatches;
+    if (classBest < 0.60) {
+        for (const Hit &hit : hits) {
+            if (hit.score < 0.60)
+                break;
+            if (std::find(pool.begin(), pool.end(), &hit) == pool.end())
+                clearMatches.append(&hit);
+        }
+    }
+    for (int index = clearMatches.size() - 1; index >= 0; --index)
+        pool.prepend(clearMatches.at(index));
+    // Mezcla por nota, conservando el orden relativo en los empates: la clase
+    // ya no tapa a las propias con buena puntuación. El primer puesto sigue
+    // siendo el mejor del conjunto.
+    std::stable_sort(pool.begin(), pool.end(), [](const Hit *a, const Hit *b) {
+        return a->score > b->score;
+    });
+    // La lista se devuelve ordenada por nota: el primer puesto debe ser el
+    // mejor del conjunto elegido, no el primero que entró en la clase. Si hay
+    // empate (habitual: una grotesca de sistema copia la métrica y la nota
+    // cuadra), gana la fuente de rotulación: la biblioteca del usuario o el
+    // catálogo.
+    if (pool.size() > 1) {
+        double topScore = 0.0;
+        for (const Hit *hit : pool)
+            topScore = std::max(topScore, hit->score);
+        const Hit *best = nullptr;
+        bool bestOwn = false;
+        for (const Hit *hit : pool) {
+            if (hit->score < topScore - 0.005)
+                continue;
+            const bool own = m_catalogFamilies.contains(hit->family)
+                             || m_extraFamilyNames.contains(hit->family);
+            if (!best || (own && !bestOwn)) {
+                best = hit;
+                bestOwn = own;
+            }
+        }
+        if (best && best != pool.first())
+            std::iter_swap(pool.begin(), std::find(pool.begin(), pool.end(), best));
+    }
+    if (qEnvironmentVariableIsSet("ET_FONT_STATS"))
+        fprintf(stdout, "TIER %d candidatas=%d umbral=%.1f\n", chosenTier,
+                static_cast<int>(pool.size()), classThreshold);
+
+    // Evita proponer tres clones casi idénticos (Arial/Swiss/Lucida...).
+    QVector<InkShape> chosenShapes;
+    const auto isDuplicate = [&](const Hit &hit) {
+        for (const InkShape &chosen : chosenShapes) {
+            if (compareShapes(hit.line, chosen) >= kDuplicateSimilarity)
+                return true;
+        }
+        return false;
+    };
+
+    int returned = 0;
+    for (int index = 0; index < pool.size(); ++index) {
+        const Hit &hit = *pool.at(index);
+        if (returned >= kMaxCandidates)
+            break;
+        // Los clones se omiten, salvo cuando omitirlos dejaría la lista por
+        // debajo de cinco: ahí se prefiere repetir el estilo a recortar.
+        const int remaining = pool.size() - index; // Incluye el actual.
+        if (returned > 0 && returned + remaining > kMinimumCandidates && isDuplicate(hit))
+            continue;
+        chosenShapes.append(hit.line);
+
+        FontCandidate candidate;
+        candidate.family = tr("%1 — %2").arg(hit.family, hit.style);
+        candidate.score = hit.score;
+        candidate.reliable = hit.score >= kReliableScore;
+        if (m_catalogFamilies.contains(hit.family) && hit.family.startsWith(QStringLiteral("Komika"))) {
+            const bool hands = hit.family.contains(QStringLiteral("Hand"))
+                || hit.family.contains(QStringLiteral("Jam"));
+            candidate.sourceUrl = hands ? QStringLiteral("https://www.dafont.com/komika-hands.font")
+                                        : QStringLiteral("https://www.dafont.com/komika-text.font");
+            candidate.licenseNote = tr("Catálogo DaFont: Komika, Vigilante Typeface Corporation / Apostrophic Labs. Avisos originales en licenses/fonts/komika_*-LICENSE.txt.");
+        } else if (m_catalogFamilies.contains(hit.family)) {
+            candidate.sourceUrl = QStringLiteral("https://fonts.google.com/specimen/%1")
+                .arg(QString::fromLatin1(QUrl::toPercentEncoding(hit.family)));
+            candidate.licenseNote = tr("Catálogo incluido: SIL Open Font License 1.1. Licencia en licenses/fonts.");
+        } else if (isOnlineFamily(hit.family, m_extraDirs, m_extraFamilyNames)) {
+            // Respaldo en línea (online-fonts): cada fuente conserva su origen.
+            // DaFont no tiene licencia uniforme: nunca se presenta como apta
+            // para uso comercial; hay que revisar la ficha de cada fuente.
+            // La familia interna a veces difiere en espacios (`DigitalStrip`
+            // frente a `Digital Strip`): se compara sin espacios ni mayúsculas.
+            const auto norm = [](const QString &name) {
+                return name.toLower().remove(QStringLiteral(" "));
+            };
+            const QString key = norm(hit.family);
+            bool isGoogle = false;
+            for (const QString &googleName : googleFamilySlugs) {
+                if (norm(googleName) == key) {
+                    isGoogle = true;
+                    candidate.sourceUrl = QStringLiteral("https://fonts.google.com/specimen/%1")
+                        .arg(QString::fromLatin1(QUrl::toPercentEncoding(googleName)));
+                    break;
+                }
+            }
+            const bool isLeague = key.startsWith(QStringLiteral("blackout"));
+            const bool isIndestructible = key == QStringLiteral("jost") || key == QStringLiteral("jost*" )
+                                          || key.startsWith(QStringLiteral("jost "));
+            if (isLeague || isIndestructible) {
+                candidate.sourceUrl = isLeague
+                    ? QStringLiteral("https://www.theleagueofmoveabletype.com/blackout")
+                    : QStringLiteral("https://indestructibletype.com/Jost.html");
+                candidate.licenseNote = (isLeague ? QStringLiteral("The League of Moveable Type: ")
+                                                 : QStringLiteral("indestructible type: "))
+                    + tr("SIL Open Font License 1.1. Uso comercial permitido. Licencia en la carpeta de descargas.");
+            } else if (isGoogle) {
+                candidate.licenseNote = tr("Google Fonts: SIL Open Font License 1.1, uso comercial permitido.");
+            } else {
+                const auto lookup = [&key, &norm](const QHash<QString, QString> &map) {
+                    for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
+                        if (norm(it.key()) == key)
+                            return it.value();
+                    }
+                    return QString();
+                };
+                const QString daSlug = lookup(daFontSlugs);
+                const QString fsSlug = lookup(fontSourceSlugs);
+                const QString fshSlug = lookup(fontShareSlugs);
+                const QString oflSlug = lookup(openFontLibrarySlugs);
+                const QString fpSlug = lookup(fontPicnicSlugs);
+                const QString vvSlug = lookup(velvetyneSlugs);
+                const QString clSlug = lookup(collletttivoSlugs);
+                QString sqSlug;
+                for (const QString &sqName : squirrelFamilies) {
+                    if (norm(sqName) == key) {
+                        sqSlug = sqName.toLower().replace(QStringLiteral(" "), QStringLiteral("-"));
+                        break;
+                    }
+                }
+                if (!daSlug.isEmpty()) {
+                    candidate.sourceUrl = QStringLiteral("https://www.dafont.com/%1.font").arg(daSlug);
+                    candidate.licenseNote = tr("DaFont: licencia por fuente, muchas solo para uso personal. NO es apta para uso comercial sin permiso del autor: revisa la ficha.");
+                } else if (!sqSlug.isEmpty()) {
+                    candidate.sourceUrl = QStringLiteral("https://www.fontsquirrel.com/fonts/%1").arg(sqSlug);
+                    candidate.licenseNote = tr("Font Squirrel: verificado para uso comercial. Revisa la licencia de la ficha.");
+                } else if (!fsSlug.isEmpty()) {
+                    candidate.sourceUrl = QStringLiteral("https://fontsource.org/fonts/%1").arg(fsSlug);
+                    candidate.licenseNote = tr("Fontsource: archivo abierto de fuentes libres (OFL/Apache), TTF servido por jsDelivr. Uso comercial permitido.");
+                } else if (!fshSlug.isEmpty()) {
+                    candidate.sourceUrl = QStringLiteral("https://www.fontshare.com/fonts/%1").arg(fshSlug);
+                    candidate.licenseNote = tr("Fontshare (Indian Type Foundry): gratis para uso personal y comercial, pero no es OFL. Revisa la licencia del ZIP.");
+                } else if (!oflSlug.isEmpty()) {
+                    candidate.sourceUrl = QStringLiteral("https://fontlibrary.org/en/font/%1").arg(oflSlug);
+                    candidate.licenseNote = tr("Open Font Library: licencia libre (OFL u otra abierta). Revisa la licencia del ZIP.");
+                } else if (!fpSlug.isEmpty()) {
+                    candidate.sourceUrl = QStringLiteral("https://fontpicnic.com/fonts/%1").arg(fpSlug);
+                    candidate.licenseNote = tr("FontPicnic: archivo abierto, SIL Open Font License 1.1. Uso comercial permitido.");
+                } else if (!vvSlug.isEmpty()) {
+                    candidate.sourceUrl = QStringLiteral("https://velvetyne.fr/fonts/%1/").arg(vvSlug);
+                    candidate.licenseNote = tr("Velvetyne: SIL Open Font License 1.1. Uso comercial permitido.");
+                } else if (!clSlug.isEmpty()) {
+                    candidate.sourceUrl = QStringLiteral("https://www.collletttivo.it/typefaces/%1").arg(clSlug);
+                    candidate.licenseNote = tr("Collletttivo: SIL Open Font License 1.1. Uso comercial permitido.");
+                } else {
+                    candidate.sourceUrl = QString();
+                    candidate.licenseNote = tr("Descarga en línea (Google/Fontsource/Fontshare/Open Font Library/FontPicnic/Velvetyne/Collletttivo/DaFont/Font Squirrel): revisa la licencia de la ficha antes de uso comercial.");
+                }
+            }
+        } else {
+            candidate.sourceUrl = QString();
+            candidate.licenseNote = tr("Fuente del sistema: comprueba su licencia antes de usarla.");
+        }
+        if (!dumpDir.isEmpty()) {
+            // Muestra legible de las elegidas para comparar el conjunto a ojo.
+            renderCandidate(hit.family, hit.style, text, 48, request.vertical)
+                .save(dumpDir + QStringLiteral("/top-%1.png")
+                          .arg(returned + 1, 2, 10, QLatin1Char('0')));
+        }
+        response.candidates.append(candidate);
+        ++returned;
+    }
+
+    response.ok = true;
+    return response;
+}
+
+} // namespace et

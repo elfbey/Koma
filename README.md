@@ -51,7 +51,9 @@ background or create layers in other programs.
 - Optional online font sites, enabled per site in **Settings → Typography**:
   Google Fonts, Fontsource, Fontshare, Open Font Library, FontPicnic, Velvetyne,
   Collletttivo, Font Squirrel, The League of Moveable Type, indestructible type,
-  DaFont, 1001 Fonts and GitHub (open fonts). Fonts are downloaded only when you
+  DaFont, 1001 Fonts and GitHub (open fonts). Only Google Fonts, Fontsource and
+  Font Squirrel are enabled by default; enable the rest when you want them.
+  Fonts are downloaded only when you
   ask; Koma does not redistribute them. The license belongs to each font or
   site, so check it before commercial use.
 
@@ -91,6 +93,8 @@ background or create layers in other programs.
 - [Python 3](https://www.python.org/) to run the setup scripts.
 - [7-Zip](https://www.7-zip.org/) only for `bootstrap_toolchain.py`.
 - [Inno Setup 6](https://jrsoftware.org/isinfo.php) only to build the installer.
+- Visual C++ Redistributable 2015–2022 (x64) installed, so its DLLs can be
+  bundled with the package (ONNX Runtime needs them).
 - Internet access to download the portable Qt toolchain and the OCR files.
 
 ### Build
@@ -230,7 +234,9 @@ crea capas en otros programas.
   **Ajustes → Tipografías**: Google Fonts, Fontsource, Fontshare, Open Font
   Library, FontPicnic, Velvetyne, Collletttivo, Font Squirrel, The League of
   Moveable Type, indestructible type, DaFont, 1001 Fonts y GitHub (fuentes
-  abiertas). Las fuentes solo se descargan cuando lo pides; Koma no las
+  abiertas). De fábrica solo vienen marcados Google Fonts, Fontsource y Font
+  Squirrel; activa los demás cuando los quieras. Las fuentes solo se descargan
+  cuando lo pides; Koma no las
   redistribuye. La licencia es de cada fuente o sitio: revísala antes de un uso
   comercial.
 
@@ -273,6 +279,8 @@ crea capas en otros programas.
 - [Python 3](https://www.python.org/) para ejecutar los scripts de preparación.
 - [7-Zip](https://www.7-zip.org/) solo para `bootstrap_toolchain.py`.
 - [Inno Setup 6](https://jrsoftware.org/isinfo.php) solo para crear el instalador.
+- Visual C++ Redistributable 2015–2022 (x64) instalado, para incluir sus DLL en
+  el paquete (ONNX Runtime las necesita).
 - Internet para descargar la cadena de herramientas Qt portable y los archivos
   del OCR.
 
