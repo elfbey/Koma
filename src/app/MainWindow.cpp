@@ -461,18 +461,17 @@ void MainWindow::buildMenus()
     toolbar->setToolButtonStyle(Qt::ToolButtonTextOnly);
     toolbar->setIconSize(QSize(20, 20));
     // Compact labels keep the primary actions reachable on a narrow phone.
-    const bool englishUi =
-        QSettings().value(QStringLiteral("ui/language"), QStringLiteral("en")).toString()
-        == QLatin1String("en");
-    openImageAction->setText(englishUi ? QStringLiteral("Open") : QStringLiteral("Abrir"));
-    openImageAction->setToolTip(englishUi ? QStringLiteral("Open image") : QStringLiteral("Abrir imagen"));
-    detectAction->setText(englishUi ? QStringLiteral("Scan") : QStringLiteral("Detectar"));
-    detectAction->setToolTip(englishUi ? QStringLiteral("Detect text") : QStringLiteral("Detectar texto"));
-    translateAllAction->setText(englishUi ? QStringLiteral("All") : QStringLiteral("Todo"));
-    translateAllAction->setToolTip(englishUi ? QStringLiteral("Translate all") : QStringLiteral("Traducir todo"));
-    translateOneAction->setText(englishUi ? QStringLiteral("Block") : QStringLiteral("Bloque"));
-    translateOneAction->setToolTip(englishUi ? QStringLiteral("Translate selected block")
-                                             : QStringLiteral("Traducir bloque seleccionado"));
+    // This Android package currently falls back to the app's Spanish source
+    // strings when the host Linguist tool is unavailable; keep toolbar labels
+    // in that same language instead of mixing English and Spanish.
+    openImageAction->setText(QStringLiteral("Abrir"));
+    openImageAction->setToolTip(QStringLiteral("Abrir imagen"));
+    detectAction->setText(QStringLiteral("OCR"));
+    detectAction->setToolTip(QStringLiteral("Detectar texto"));
+    translateAllAction->setText(QStringLiteral("Todo"));
+    translateAllAction->setToolTip(QStringLiteral("Traducir todo"));
+    translateOneAction->setText(QStringLiteral("Bloque"));
+    translateOneAction->setToolTip(QStringLiteral("Traducir bloque seleccionado"));
 #endif
     // La barra solo lleva el flujo principal. Guardar y exportar viven en
     // Archivo; editar los bloques, en el desplegable y en el menú contextual.
