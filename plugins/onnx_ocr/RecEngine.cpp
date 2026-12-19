@@ -22,7 +22,12 @@ constexpr int kMaxInputWidth = 3200;
 
 QString defaultRuntimePath()
 {
+#ifdef Q_OS_ANDROID
+    // El shared object se empaqueta como biblioteca nativa del APK.
+    return QStringLiteral("onnxruntime");
+#else
     return QCoreApplication::applicationDirPath() + QStringLiteral("/onnxruntime.dll");
+#endif
 }
 
 QString defaultModelPath()
