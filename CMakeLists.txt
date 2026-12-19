@@ -361,7 +361,9 @@ if(ANDROID)
         "${ORT_LIBRARY}")
     set_property(TARGET editor-trad PROPERTY QT_ANDROID_EXTRA_LIBS "${ET_ANDROID_EXTRA_LIBS}")
     set_property(TARGET editor-trad PROPERTY QT_ANDROID_PACKAGE_NAME "org.koma.mobile")
+    set_property(TARGET editor-trad PROPERTY QT_ANDROID_APP_NAME "Koma")
     set_property(TARGET editor-trad PROPERTY QT_ANDROID_MIN_SDK_VERSION 23)
+    set_property(TARGET editor-trad PROPERTY QT_ANDROID_TARGET_SDK_VERSION 35)
 endif()
 
 # ---------------------------------------------------------------- pruebas
