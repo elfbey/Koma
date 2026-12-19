@@ -35,8 +35,33 @@ Windows desktop application and the `main` branch are intentionally unchanged.
 7. Build and test a signed/unsigned ARM64 APK in GitHub Actions. Verify install,
    image import, OCR, editing, translation and export on an Android device.
 
+## Implemented on `android-port`
+
+- Added an Android-only four-tab workspace: Image, Blocks, Edit and Fonts.
+  Desktop split-pane layout remains unchanged.
+- Reduced the Android minimum window size and increased touch-target sizing.
+- Added Qt Android JNI lookup for the installed native-library directory and
+  restricted Android plugin discovery to the bundled `plugin_*.so` modules.
+- Added Android OCR-model extraction from Qt resources into app-private storage.
+- Added an Android ONNX Runtime AAR bootstrap option:
+  `python tools/fetch_ocr_deps.py --android --abi arm64-v8a`.
+- Added Android CMake rules for the ARM64 ONNX library, OCR model resources,
+  native plugin packaging, package ID `org.koma.mobile`, and minimum SDK 23.
+- On Android, secret persistence is deliberately rejected. The current branch
+  does not claim to provide Android Keystore integration.
+
+## Remaining work / verification
+
+1. Verify the Android SDK + Qt toolchain CI run and fix compile/package errors.
+2. Verify the APK on a real Android ARM64 device, including content-picker
+   image import, OCR model loading, editing, translation and TXT export.
+3. Replace the temporary refusal to persist API keys with Android Keystore.
+4. Confirm the fonts and optional ONNX model resources are all packaged and
+   memory usage is acceptable on a phone.
+
 ## Current status
 
-Repository audit and isolated branch are complete. This file is a porting
-checklist, not a claim that an APK has been built. The current upstream CMake
-configuration and Windows-only dependency bootstrap are not yet Android-ready.
+The Android implementation and CI workflow are in progress on this branch.
+The first GitHub Actions build has started; no installable APK has been
+verified or released yet. This status must be updated after the CI result and
+real-device testing.
