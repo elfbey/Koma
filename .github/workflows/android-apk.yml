@@ -1,0 +1,105 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - android-port
+    paths:
+      - "CMakeLists.txt"
+      - "src/**"
+      - "plugins/**"
+      - "tools/fetch_ocr_deps.py"
+      - ".github/workflows/android-apk.yml"
+      - "assets/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK and NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0 ndk;26.1.10909125"
+
+      - name: Install Qt for Android
+        id: install-qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: linux
+          target: android
+          arch: android_arm64_v8a
+          dir: "${{ runner.temp }}/Qt"
+          install-deps: true
+
+      - name: Locate Android NDK
+        shell: bash
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          NDK_DIR="$SDK_DIR/ndk/26.1.10909125"
+          test -f "$NDK_DIR/build/cmake/android.toolchain.cmake"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Download ONNX Runtime and OCR models
+        run: python tools/fetch_ocr_deps.py --android --abi arm64-v8a
+
+      - name: Configure Android build
+        shell: bash
+        run: |
+          cmake -S . -B build-android \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-23 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" \
+            -DQT_HOST_PATH="$QT_HOST_PATH"
+
+      - name: Build APK
+        run: cmake --build build-android --target editor-trad --parallel 2
+
+      - name: Sign APK with an ephemeral debug key
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(find build-android -type f -name '*.apk' -print -quit)"
+          test -n "$APK"
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          if "$BUILD_TOOLS/apksigner" verify "$APK" >/dev/null 2>&1; then
+            cp "$APK" Koma-android-arm64.apk
+          else
+            keytool -genkeypair -noprompt \
+              -keystore "$RUNNER_TEMP/koma-debug.keystore" \
+              -storepass android -keypass android -alias androiddebugkey \
+              -dname "CN=Android Debug,O=Android,C=US" \
+              -keyalg RSA -keysize 2048 -validity 10000
+            "$BUILD_TOOLS/zipalign" -f -v 4 "$APK" "$RUNNER_TEMP/Koma-aligned.apk"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$RUNNER_TEMP/koma-debug.keystore" \
+              --ks-pass pass:android --key-pass pass:android \
+              --out Koma-android-arm64.apk "$RUNNER_TEMP/Koma-aligned.apk"
+          fi
+          "$BUILD_TOOLS/apksigner" verify --verbose Koma-android-arm64.apk
+          ls -lh Koma-android-arm64.apk
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Koma-Android-arm64
+          path: Koma-android-arm64.apk
+          if-no-files-found: error
+          retention-days: 14
