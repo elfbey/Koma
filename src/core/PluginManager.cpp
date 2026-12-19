@@ -63,7 +63,7 @@ void PluginManager::loadFromDirectory(const QString &directory)
 
 #ifdef Q_OS_ANDROID
     const QFileInfoList entries =
-        dir.entryInfoList({QStringLiteral("plugin_*.so")}, QDir::Files);
+        dir.entryInfoList({QStringLiteral("libplugin_*.so")}, QDir::Files);
 #else
     const QFileInfoList entries =
         dir.entryInfoList({QStringLiteral("*.dll"), QStringLiteral("*.so"), QStringLiteral("*.dylib")},
