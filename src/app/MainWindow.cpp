@@ -539,7 +539,11 @@ void MainWindow::buildUi()
     for (QComboBox *combo : {m_ocrCombo, m_exporterCombo, m_ocrLangCombo, m_sourceLangCombo,
                              m_targetLangCombo})
         combo->hide();
+#ifdef Q_OS_ANDROID
+    m_translationCombo->setMinimumWidth(120);
+#else
     m_translationCombo->setMinimumWidth(240);
+#endif
 
     auto *translationLabel = new QLabel(tr("Traducir con:"), providerBox);
     translationLabel->setObjectName(QStringLiteral("fieldLabel"));
