@@ -52,6 +52,7 @@ jobs:
           SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           NDK_DIR="$SDK_DIR/ndk/26.1.10909125"
           test -f "$NDK_DIR/build/cmake/android.toolchain.cmake"
+          echo "SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
 
       - name: Locate Qt CMake package
