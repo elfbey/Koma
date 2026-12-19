@@ -13,6 +13,10 @@ if(NOT ANDROID)
     find_package(Qt6 6.5 REQUIRED COMPONENTS Test)
 endif()
 qt_standard_project_setup()
+if(ANDROID AND COMMAND qt_policy)
+    # Qt 6.6+ allows target-file generator expressions in Android lib lists.
+    qt_policy(SET QTP0002 NEW)
+endif()
 
 # ---------------------------------------------------------------- núcleo
 set(DEPS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/.deps)
