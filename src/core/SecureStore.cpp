@@ -127,12 +127,17 @@ QString loadSecret(const QString &key)
             return value;
     }
 
+#ifdef Q_OS_ANDROID
+    // No se leen claves antiguas en texto claro en Android.
+    return {};
+#else
     // Migración desde la versión que guardaba la clave legible.
     const QString legacy = settings.value(key).toString();
     if (legacy.isEmpty())
         return {};
     saveSecret(key, legacy);
     return legacy;
+#endif
 }
 
 void removeSecret(const QString &key)
