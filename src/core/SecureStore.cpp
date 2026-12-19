@@ -68,9 +68,23 @@ QString decode(const QString &stored, bool *ok)
         return {};
     return QString::fromUtf8(plain);
 }
+#elif defined(Q_OS_ANDROID)
+// No se persisten claves en texto reversible. Hasta integrar Android Keystore,
+// la app rechaza guardar secretos en lugar de degradar silenciosamente a Base64.
+QString encode(const QString &, bool *ok)
+{
+    *ok = false;
+    return {};
+}
+
+QString decode(const QString &, bool *ok)
+{
+    *ok = false;
+    return {};
+}
 #else
-// La primera versión se distribuye para Windows x64; en otro sistema no hay un
-// almacén equivalente garantizado y se avisa en la documentación.
+// La primera versión se distribuye para Windows x64; en otros sistemas no hay un
+// almacén equivalente garantizado y se rechaza el almacenamiento de secretos.
 QString encode(const QString &value, bool *ok)
 {
     *ok = true;
