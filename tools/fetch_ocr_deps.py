@@ -96,7 +96,6 @@ ORT_DIR = DEPS / "onnxruntime"
 MODEL_DIR = DEPS / "models"
 HEADERS = [
     "build/native/include/onnxruntime_c_api.h",
-    "build/native/include/onnxruntime_ep_c_api.h",
     "build/native/include/onnxruntime_float16.h",
 ]
 
