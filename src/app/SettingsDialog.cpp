@@ -18,6 +18,8 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QTabWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -269,8 +271,19 @@ SettingsDialog::SettingsDialog(QWidget *parent,
     layout->addWidget(tabs, 1);
     layout->addWidget(m_applyNote);
     layout->addWidget(buttons);
+#ifdef Q_OS_ANDROID
+    // Use the available logical screen size so the modal settings page does
+    // not extend beyond the phone display. Both tabs already scroll vertically.
+    const QScreen *screen = QGuiApplication::primaryScreen();
+    const QSize available = screen ? screen->availableGeometry().size() : QSize(360, 640);
+    const int dialogWidth = qMax(300, qMin(560, available.width() - 24));
+    const int dialogHeight = qMax(360, qMin(560, available.height() - 64));
+    setMinimumSize(qMin(300, dialogWidth), qMin(360, dialogHeight));
+    resize(dialogWidth, dialogHeight);
+#else
     setMinimumSize(560, 420);
     resize(680, 560);
+#endif
     // La ruta larga se lee desde el principio; el cursor no la deja cortada.
     m_fontFolder->setCursorPosition(0);
 }
