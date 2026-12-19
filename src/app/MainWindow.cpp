@@ -460,6 +460,19 @@ void MainWindow::buildMenus()
 #ifdef Q_OS_ANDROID
     toolbar->setToolButtonStyle(Qt::ToolButtonTextOnly);
     toolbar->setIconSize(QSize(20, 20));
+    // Compact labels keep the primary actions reachable on a narrow phone.
+    const bool englishUi =
+        QSettings().value(QStringLiteral("ui/language"), QStringLiteral("en")).toString()
+        == QLatin1String("en");
+    openImageAction->setText(englishUi ? QStringLiteral("Open") : QStringLiteral("Abrir"));
+    openImageAction->setToolTip(englishUi ? QStringLiteral("Open image") : QStringLiteral("Abrir imagen"));
+    detectAction->setText(englishUi ? QStringLiteral("Scan") : QStringLiteral("Detectar"));
+    detectAction->setToolTip(englishUi ? QStringLiteral("Detect text") : QStringLiteral("Detectar texto"));
+    translateAllAction->setText(englishUi ? QStringLiteral("All") : QStringLiteral("Todo"));
+    translateAllAction->setToolTip(englishUi ? QStringLiteral("Translate all") : QStringLiteral("Traducir todo"));
+    translateOneAction->setText(englishUi ? QStringLiteral("Block") : QStringLiteral("Bloque"));
+    translateOneAction->setToolTip(englishUi ? QStringLiteral("Translate selected block")
+                                             : QStringLiteral("Traducir bloque seleccionado"));
 #endif
     // La barra solo lleva el flujo principal. Guardar y exportar viven en
     // Archivo; editar los bloques, en el desplegable y en el menú contextual.
@@ -493,6 +506,23 @@ void MainWindow::buildMenus()
     editMenu->addAction(m_moveUpAction);
     editMenu->addAction(m_moveDownAction);
     editMenu->addAction(m_reviewAction);
+#ifdef Q_OS_ANDROID
+    // The desktop menu bar is hidden on phones, so its file and settings
+    // actions must remain available from the mobile overflow menu.
+    editMenu->addSeparator();
+    editMenu->addAction(openProjectAction);
+    editMenu->addAction(saveAction);
+    editMenu->addAction(saveAsAction);
+    editMenu->addSeparator();
+    editMenu->addAction(exportReportAction);
+    editMenu->addAction(exportTranslationsAction);
+    editMenu->addSeparator();
+    editMenu->addAction(settingsAction);
+    editMenu->addAction(onlineFontsAction);
+    editMenu->addAction(aboutAction);
+    editMenu->addSeparator();
+    editMenu->addAction(quitAction);
+#endif
     editButton->setMenu(editMenu);
     toolbar->addWidget(editButton);
     toolbar->addSeparator();
