@@ -68,6 +68,21 @@ jobs:
           echo "QT6_DIR=$QT6_DIR" >> "$GITHUB_ENV"
           echo "Using Qt6 CMake package: $QT6_DIR"
 
+      - name: Locate Qt component CMake packages
+        shell: bash
+        run: |
+          for component in Core Gui Widgets Network; do
+            CONFIG_FILE="$(find "$QT_ROOT_DIR/lib/cmake" -type f -name "Qt6${component}Config.cmake" -print -quit)"
+            if [ -z "$CONFIG_FILE" ]; then
+              echo "Qt6${component}Config.cmake was not found below $QT_ROOT_DIR"
+              find "$QT_ROOT_DIR/lib/cmake" -maxdepth 2 -type f -name "Qt6*Config.cmake" -print
+              exit 1
+            fi
+            VAR_NAME="Qt6${component}_DIR"
+            echo "$VAR_NAME=$(dirname "$CONFIG_FILE")" >> "$GITHUB_ENV"
+            echo "Using $VAR_NAME=$(dirname "$CONFIG_FILE")"
+          done
+
       - name: Download ONNX Runtime and OCR models
         run: python tools/fetch_ocr_deps.py --android --abi arm64-v8a
 
@@ -82,6 +97,10 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$QT_HOST_PATH" \
             -DQt6_DIR="$QT6_DIR" \
+            -DQt6Core_DIR="$Qt6Core_DIR" \
+            -DQt6Gui_DIR="$Qt6Gui_DIR" \
+            -DQt6Widgets_DIR="$Qt6Widgets_DIR" \
+            -DQt6Network_DIR="$Qt6Network_DIR" \
             -DQT_HOST_PATH="$QT_HOST_PATH"
 
       - name: Build APK
