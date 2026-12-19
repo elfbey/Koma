@@ -54,6 +54,20 @@ jobs:
           test -f "$NDK_DIR/build/cmake/android.toolchain.cmake"
           echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
 
+      - name: Locate Qt CMake package
+        shell: bash
+        run: |
+          test -d "$QT_ROOT_DIR"
+          QT6_CONFIG="$(find "$QT_ROOT_DIR" -type f -name Qt6Config.cmake -print -quit)"
+          if [ -z "$QT6_CONFIG" ]; then
+            echo "Qt6Config.cmake was not found below $QT_ROOT_DIR"
+            find "$QT_ROOT_DIR" -maxdepth 5 -type d -name cmake -print
+            exit 1
+          fi
+          QT6_DIR="$(dirname "$QT6_CONFIG")"
+          echo "QT6_DIR=$QT6_DIR" >> "$GITHUB_ENV"
+          echo "Using Qt6 CMake package: $QT6_DIR"
+
       - name: Download ONNX Runtime and OCR models
         run: python tools/fetch_ocr_deps.py --android --abi arm64-v8a
 
@@ -66,7 +80,8 @@ jobs:
             -DANDROID_PLATFORM=android-23 \
             -DANDROID_STL=c++_shared \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" \
+            -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$QT_HOST_PATH" \
+            -DQt6_DIR="$QT6_DIR" \
             -DQT_HOST_PATH="$QT_HOST_PATH"
 
       - name: Build APK
