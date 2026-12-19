@@ -70,10 +70,17 @@ function(editortrad_add_plugin name)
     cmake_parse_arguments(P "" "" "SOURCES;LIBS" ${ARGN})
     add_library(${name} MODULE ${P_SOURCES})
     target_link_libraries(${name} PRIVATE editortrad_core ${P_LIBS})
+    if(ANDROID)
+        # Android's APK packager requires every native shared library to use
+        # the conventional lib*.so name; desktop keeps the original plugin_*.so.
+        set(ET_PLUGIN_PREFIX "lib")
+    else()
+        set(ET_PLUGIN_PREFIX "")
+    endif()
     set_target_properties(${name} PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY ${PLUGIN_OUTPUT_DIR}
         RUNTIME_OUTPUT_DIRECTORY ${PLUGIN_OUTPUT_DIR}
-        PREFIX "")
+        PREFIX "${ET_PLUGIN_PREFIX}")
 endfunction()
 
 editortrad_add_plugin(plugin_region_segmenter
