@@ -1,6 +1,7 @@
 #include "DetEngine.h"
 
 #include <QCoreApplication>
+#include <QStandardPaths>
 #include <QDir>
 #include <QFile>
 #include <QObject>
@@ -58,7 +59,12 @@ QString defaultRuntimePath()
 
 QString defaultModelPath()
 {
+#ifdef Q_OS_ANDROID
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+        + QStringLiteral("/models/det.onnx");
+#else
     return QCoreApplication::applicationDirPath() + QStringLiteral("/models/det.onnx");
+#endif
 }
 
 float sigmoid(float value)
