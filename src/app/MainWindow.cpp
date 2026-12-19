@@ -43,6 +43,7 @@
 #include <QTextEdit>
 #include <QToolBar>
 #include <QToolButton>
+#include <QTabWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -80,6 +81,12 @@ QComboBox, QLineEdit, QTextEdit, QPlainTextEdit { background: #ffffff;
     selection-background-color: #2f6fed; selection-color: #ffffff; }
 QComboBox:focus, QLineEdit:focus, QTextEdit:focus { border: 1px solid #2f6fed; }
 QComboBox { min-height: 22px; }
+#ifdef Q_OS_ANDROID
+QPushButton { min-height: 42px; padding: 8px 12px; }
+QComboBox { min-height: 42px; }
+QTextEdit { font-size: 11pt; }
+QListWidget::item { padding: 8px 10px; min-height: 34px; }
+#endif
 QTextEdit { font-size: 10pt; }
 QComboBox::drop-down { border: none; width: 22px; }
 QPushButton { background: #ffffff; border: 1px solid #d7dce6; border-radius: 6px;
@@ -117,6 +124,10 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 QScrollBar::handle:hover { background: #aeb8c8; }
 QTabWidget::pane { border: 1px solid #e2e6ee; border-radius: 8px; background: #ffffff;
                    top: -1px; }
+QTabWidget#mobileWorkspace::pane { border: none; border-radius: 0; background: #f3f5f9; }
+QTabWidget#mobileWorkspace QTabBar::tab { min-height: 46px; min-width: 62px;
+    padding: 6px 12px; margin: 0 2px; border-radius: 9px; font-size: 10pt; }
+QTabWidget#mobileWorkspace QTabBar::tab:selected { background: #e8f0ff; color: #14387a; }
 QTabBar::tab { background: transparent; color: #5b6475; padding: 7px 16px;
                margin-right: 4px; border-radius: 6px; }
 QTabBar::tab:selected { background: #ffffff; color: #14387a; font-weight: 600; }
@@ -226,6 +237,10 @@ MainWindow::MainWindow(QWidget *parent)
 {
     setAcceptDrops(true);
     setStyleSheet(appStyleSheet());
+#ifdef Q_OS_ANDROID
+    // Telefonlarda yatay masaüstü menüsü yerine sekmeli mobil çalışma alanı.
+    menuBar()->hide();
+#endif
     loadPlugins();
     buildActions();
     buildMenus();
@@ -233,9 +248,15 @@ MainWindow::MainWindow(QWidget *parent)
     refreshProviderCombos();
     refreshBlockList();
     updateWindowTitle();
-    // Cabe en una pantalla de 1366 × 768, también con la barra de tareas.
+    // La versión de escritorio conserva su tamaño de trabajo; Android debe
+    // aceptar el ancho real de un teléfono y usar el área disponible completa.
+#ifdef Q_OS_ANDROID
+    setMinimumSize(320, 480);
+    resize(390, 844);
+#else
     setMinimumSize(1040, 620);
     resize(1340, 700);
+#endif
 
     // La carpeta de tipografías propias se registra en la primera sugerencia
     // y al guardar Ajustes, no al arrancar: con una biblioteca grande, cargarla
@@ -438,6 +459,10 @@ void MainWindow::buildMenus()
     toolbar->setMovable(false);
     toolbar->setIconSize(QSize(18, 18));
     toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+#ifdef Q_OS_ANDROID
+    toolbar->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    toolbar->setIconSize(QSize(20, 20));
+#endif
     // La barra solo lleva el flujo principal. Guardar y exportar viven en
     // Archivo; editar los bloques, en el desplegable y en el menú contextual.
     toolbar->addAction(openImageAction);
@@ -456,6 +481,9 @@ void MainWindow::buildMenus()
     auto *editButton = new QToolButton(toolbar);
     editButton->setObjectName(QStringLiteral("editMenuButton"));
     editButton->setText(tr("Editar"));
+#ifdef Q_OS_ANDROID
+    editButton->setText(tr("Más"));
+#endif
     editButton->setPopupMode(QToolButton::InstantPopup);
     auto *editMenu = new QMenu(editButton);
     editMenu->addAction(m_addRegionAction);
@@ -477,6 +505,11 @@ void MainWindow::buildMenus()
     m_fontsDockAction->setToolTip(tr("Muestra u oculta el panel de tipografías."));
     m_fontsDockAction->setStatusTip(
         tr("Abre el panel con las fuentes parecidas al bloque seleccionado."));
+#ifdef Q_OS_ANDROID
+    // Las fuentes tienen una pestaña propia en móvil; no duplicar el acceso
+    // en una barra que dispone de muy poco espacio horizontal.
+    m_fontsDockAction->setVisible(false);
+#endif
 }
 
 void MainWindow::buildUi()
@@ -692,9 +725,14 @@ void MainWindow::buildUi()
     m_fontScroll->setWidget(m_fontList);
     fontsLayout->addWidget(m_fontScroll, 1);
 
+#ifdef Q_OS_ANDROID
+    // En móvil las sugerencias ocupan una pestaña independiente.
+    fontsPanel->show();
+#else
     fontsPanel->hide();
     if (m_fontsDockAction)
         connect(m_fontsDockAction, &QAction::toggled, this, &MainWindow::toggleFontsPanel);
+#endif
 
     connect(m_originalEdit, &QTextEdit::textChanged, this, &MainWindow::onOriginalEdited);
     connect(m_translationEdit, &QTextEdit::textChanged, this, &MainWindow::onTranslationEdited);
@@ -722,14 +760,35 @@ void MainWindow::buildUi()
     topLayout->addWidget(providerBox);
     topLayout->addWidget(blockSection, 1);
 
-    // Dos zonas redimensionables: arriba proveedores y bloques, abajo el
-    // detalle. El mínimo del detalle cubre etiquetas y los dos cuadros.
+#ifdef Q_OS_ANDROID
+    // Diseño móvil: cada tarea tiene una pantalla propia. Esto evita reducir
+    // la imagen y los campos de texto a columnas ilegibles en 360–430 px.
+    auto makeMobileScroll = [this](QWidget *content) {
+        auto *scroll = new QScrollArea(this);
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll->setWidget(content);
+        return scroll;
+    };
+
+    auto *mobileTabs = new QTabWidget(this);
+    mobileTabs->setObjectName(QStringLiteral("mobileWorkspace"));
+    mobileTabs->setDocumentMode(true);
+    mobileTabs->setTabPosition(QTabWidget::South);
+    mobileTabs->addTab(m_view, tr("Imagen"));
+    mobileTabs->addTab(makeMobileScroll(topPanel), tr("Bloques"));
+    mobileTabs->addTab(makeMobileScroll(detailsBox), tr("Editar"));
+    mobileTabs->addTab(makeMobileScroll(fontsPanel), tr("Fuentes"));
+    mobileTabs->setCurrentIndex(0);
+    setCentralWidget(mobileTabs);
+#else
+    // Escritorio: dos zonas redimensionables y paneles simultáneos.
     auto *rightSplitter = new QSplitter(Qt::Vertical, this);
     rightSplitter->setObjectName(QStringLiteral("rightSplitter"));
     rightSplitter->setChildrenCollapsible(false);
     rightSplitter->addWidget(topPanel);
     rightSplitter->addWidget(detailsBox);
-    // El alto sobrante va a la lectura, no a la lista de bloques.
     rightSplitter->setStretchFactor(0, 0);
     rightSplitter->setStretchFactor(1, 1);
     rightSplitter->setSizes({190, 400});
@@ -750,7 +809,6 @@ void MainWindow::buildUi()
     leftSplitter->addWidget(fontsPanel);
     leftSplitter->setStretchFactor(0, 1);
     leftSplitter->setStretchFactor(1, 2);
-    // La imagen cede alto a las muestras: con 620 px hay que ver varias filas.
     leftSplitter->setSizes({160, 360});
 
     auto *splitter = new QSplitter(Qt::Horizontal, this);
@@ -759,8 +817,8 @@ void MainWindow::buildUi()
     splitter->setStretchFactor(0, 3);
     splitter->setStretchFactor(1, 2);
     splitter->setSizes({760, 560});
-
     setCentralWidget(splitter);
+#endif
 
     m_progress = new QProgressBar(this);
     m_progress->setObjectName(QStringLiteral("progressBar"));
