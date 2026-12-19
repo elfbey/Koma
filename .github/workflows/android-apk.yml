@@ -70,7 +70,7 @@ jobs:
             -DQT_HOST_PATH="$QT_HOST_PATH"
 
       - name: Build APK
-        run: cmake --build build-android --target editor-trad --parallel 2
+        run: cmake --build build-android --target apk --parallel 2
 
       - name: Sign APK with an ephemeral debug key
         shell: bash
